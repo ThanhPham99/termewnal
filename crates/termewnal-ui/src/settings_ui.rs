@@ -1135,6 +1135,12 @@ impl SettingsUiState {
                             scrollable::Scrollbar::new().width(2).scroller_width(2),
                         ))
                         .width(Length::Fill),
+                    badge_pill(
+                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                        chrome.text_muted,
+                        chrome.well_bg,
+                        chrome.border_subtle,
+                    ),
                     button(text("×").size(15.0))
                         .padding([2, 8])
                         .style(tab_bar_button_style(chrome, false, false))
@@ -1186,12 +1192,19 @@ impl SettingsUiState {
                             .size(17.0)
                             .font(ui_font_medium())
                             .color(chrome.text_emphasis),
+                        badge_pill(
+                            format!("v{}", env!("CARGO_PKG_VERSION")),
+                            chrome.text_muted,
+                            chrome.well_bg,
+                            chrome.border_subtle,
+                        ),
                         space::horizontal(),
                         button(text("×").size(15.0).font(ui_font()))
                             .padding([2, 7])
                             .style(tab_bar_button_style(chrome, false, false))
                             .on_press(Message::CloseSettingsModal),
                     ]
+                    .spacing(6)
                     .padding(Padding {
                         top: 4.0,
                         right: 4.0,

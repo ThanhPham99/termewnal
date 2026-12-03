@@ -367,6 +367,11 @@ pub fn render_status_bar(
     render_status_bar_responsive(snapshot, palette, 1280.0)
 }
 
+/// Returns the formatted application version badge shown in the status bar (e.g. `"v1.0.4"`).
+pub fn app_version_label() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Renders the bottom Status Bar responsively for `window_width`, wrapping cleanly on narrow screens.
 pub fn render_status_bar_responsive(
     snapshot: &StatusBarSnapshot,
@@ -661,6 +666,20 @@ pub fn render_status_bar_responsive(
                 StatusBarAction::OpenCommandPalette,
             )),
         "Command Palette",
+        tooltip::Position::Top,
+        chrome,
+    ));
+
+    let version_label = app_version_label();
+    right_items.push(chrome_tooltip(
+        container(
+            text(version_label.clone())
+                .size(FONT_META)
+                .font(mono_font())
+                .color(chrome.text_muted),
+        )
+        .padding([4, 6]),
+        format!("Termewnal {version_label}"),
         tooltip::Position::Top,
         chrome,
     ));

@@ -1464,6 +1464,11 @@ fn wave1_chrome_contrast_button_states_and_layout_rendering() {
         }
     }
 
+    assert_eq!(
+        termewnal_ui::status_bar::app_version_label(),
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    );
+
     // Close active tab to test Welcome view across all 3 sizes as well.
     if let Some(tid) = state.active_tab_id() {
         let _ = state.update(Message::CloseTab(tid));

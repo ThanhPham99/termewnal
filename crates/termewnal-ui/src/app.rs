@@ -11013,17 +11013,22 @@ impl AppState {
                 );
 
                 let mut inner_row = row![
-                    button(select_row)
-                        .padding(Padding {
-                            top: 0.0,
-                            right: 4.0,
-                            bottom: 0.0,
-                            left: 10.0,
-                        })
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(tab_button_style(chrome, is_active))
-                        .on_press(Message::SelectTab(tab.id)),
+                    button(
+                        container(select_row)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .center_y(Length::Fill),
+                    )
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 4.0,
+                        bottom: 0.0,
+                        left: 10.0,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(tab_button_style(chrome, is_active))
+                    .on_press(Message::SelectTab(tab.id)),
                 ]
                 .spacing(2)
                 .padding(Padding {
@@ -11058,21 +11063,37 @@ impl AppState {
                 };
                 let menu_y = Self::tab_context_menu_anchor_y(tab_pos, window_height);
                 inner_row = inner_row.push(
-                    button(text("⋯").size(13.0).font(ui_font()))
-                        .padding([2, 5])
-                        .style(tab_bar_button_style(chrome, false, false))
-                        .on_press(Message::OpenTabContextMenu {
-                            tab_id: tab.id,
-                            position: Point::new(menu_x, menu_y),
-                        }),
+                    button(
+                        container(text("⋯").size(13.0).font(ui_font()))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .center_x(Length::Fill)
+                            .center_y(Length::Fill),
+                    )
+                    .padding(0)
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(24.0))
+                    .style(tab_bar_button_style(chrome, false, false))
+                    .on_press(Message::OpenTabContextMenu {
+                        tab_id: tab.id,
+                        position: Point::new(menu_x, menu_y),
+                    }),
                 );
 
                 if !tab.pinned {
                     inner_row = inner_row.push(
-                        button(text("×").size(14.0).font(ui_font()))
-                            .padding([2, 6])
-                            .style(tab_bar_button_style(chrome, false, false))
-                            .on_press(Message::CloseTab(tab.id)),
+                        button(
+                            container(text("×").size(14.0).font(ui_font()))
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .center_x(Length::Fill)
+                                .center_y(Length::Fill),
+                        )
+                        .padding(0)
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(24.0))
+                        .style(tab_bar_button_style(chrome, false, false))
+                        .on_press(Message::CloseTab(tab.id)),
                     );
                 }
 
@@ -11206,11 +11227,14 @@ impl AppState {
         };
         let new_tab_btn = chrome_tooltip(
             button(
-                text("+")
-                    .size(17.0)
-                    .font(ui_font()),
+                container(text("+").size(17.0).font(ui_font()))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
             )
-            .padding([0, 12])
+            .padding(0)
+            .width(Length::Fixed(36.0))
             .height(Length::Fixed(TAB_BAR_HEIGHT))
             .style(tab_bar_button_style(chrome, false, false))
             .on_press(Message::NewTab),
@@ -11279,20 +11303,28 @@ impl AppState {
         let mut right_toolbar = row![].spacing(0).align_y(Alignment::Center);
         if show_zoomed {
             right_toolbar = right_toolbar.push(
-                button(text("Zoomed").size(11.5).font(ui_font_semibold()))
-                    .padding([0, 8])
-                    .height(Length::Fixed(TAB_BAR_HEIGHT))
-                    .style(tab_bar_button_style(chrome, true, false))
-                    .on_press(Message::TogglePaneZoom),
+                button(
+                    container(text("Zoomed").size(11.5).font(ui_font_semibold()))
+                        .height(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .padding([0, 8])
+                .height(Length::Fixed(TAB_BAR_HEIGHT))
+                .style(tab_bar_button_style(chrome, true, false))
+                .on_press(Message::TogglePaneZoom),
             );
         }
         if show_broadcast {
             right_toolbar = right_toolbar.push(
-                button(text("Broadcast").size(11.5).font(ui_font_semibold()))
-                    .padding([0, 8])
-                    .height(Length::Fixed(TAB_BAR_HEIGHT))
-                    .style(tab_bar_button_style(chrome, true, true))
-                    .on_press(Message::ToggleBroadcastInput),
+                button(
+                    container(text("Broadcast").size(11.5).font(ui_font_semibold()))
+                        .height(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .padding([0, 8])
+                .height(Length::Fixed(TAB_BAR_HEIGHT))
+                .style(tab_bar_button_style(chrome, true, true))
+                .on_press(Message::ToggleBroadcastInput),
             );
         }
 
