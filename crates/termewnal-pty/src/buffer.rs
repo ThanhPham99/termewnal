@@ -15,7 +15,7 @@ use alacritty_terminal::vte::ansi::{
 use alacritty_terminal::vte::{Parser as VteParser, Perform};
 use tokio::sync::{Notify, mpsc};
 
-use crate::ergonomics::{GridSearchMatch, search_term_matches};
+use crate::ergonomics::{GridSearchMatch, SearchOptions, search_term_matches, search_term_matches_with_options};
 use crate::logging::SessionLogger;
 use crate::session::{
     CursorSnapshot, GridRange, PtyEvent, TermDimensions, TerminalCell, TerminalProgressState,
@@ -287,6 +287,15 @@ impl TerminalBuffer {
             .and_then(|g| g.as_ref().map(|l| l.path().to_path_buf()))
     }
 
+    /// Flushes any buffered session log bytes to disk if logging is currently active.
+    pub fn flush_logging(&self) {
+        if let Ok(mut guard) = self.logger.lock()
+            && let Some(logger) = guard.as_mut()
+        {
+            let _ = logger.flush();
+        }
+    }
+
     /// Clears both the visible terminal grid and retained scrollback history.
     pub fn clear_screen_and_scrollback(&self) {
         {
@@ -468,6 +477,16 @@ impl TerminalBuffer {
     pub fn search_scrollback(&self, query: &str) -> Vec<GridSearchMatch> {
         let term = self.term.lock().expect("term mutex poisoned");
         search_term_matches(&term, query)
+    }
+
+    /// Searches scrollback history and visible screen using explicit [`SearchOptions`].
+    pub fn search_scrollback_with_options(
+        &self,
+        query: &str,
+        opts: SearchOptions,
+    ) -> Result<Vec<GridSearchMatch>, String> {
+        let term = self.term.lock().expect("term mutex poisoned");
+        search_term_matches_with_options(&term, query, opts)
     }
 
     /// Scrolls the viewport if needed so `target` becomes visible, returning the new offset.

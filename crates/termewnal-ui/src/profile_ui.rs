@@ -18,7 +18,7 @@ use termewnal_core::{
     SerialInputMode, SerialOutputMode, SerialParity, SshAuthMethod, SshProxyConfig, SshProxyKind,
     ThemePalette, TunnelDirection, TunnelRule,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::app::Message;
 use crate::ui_theme::{
@@ -148,6 +148,7 @@ pub struct ProfileEditorState {
     pub tags: String,
     pub kind: ProfileKindChoice,
     pub local_shell: String,
+    pub local_args: String,
     pub local_working_dir: String,
     pub ssh_host: String,
     pub ssh_port: String,
@@ -177,6 +178,9 @@ pub struct ProfileEditorState {
     pub script_expect_draft: String,
     pub script_send_draft: String,
     pub script_is_regex_draft: bool,
+    pub script_delay_ms_draft: String,
+    pub script_append_newline_draft: bool,
+    pub script_secret_ref_draft: String,
     pub tunnels: Vec<TunnelRule>,
     pub tunnel_name_draft: String,
     pub tunnel_dir_draft: TunnelDirection,
@@ -184,6 +188,8 @@ pub struct ProfileEditorState {
     pub tunnel_bind_port_draft: String,
     pub tunnel_target_host_draft: String,
     pub tunnel_target_port_draft: String,
+    pub tunnel_standalone_draft: bool,
+    pub tunnel_hold_grace_draft: String,
     pub serial_port: String,
     pub serial_baud_rate: String,
     pub serial_data_bits: u8,
@@ -202,6 +208,8 @@ pub struct ProfileEditorState {
     pub docker_shell: String,
     pub docker_user: String,
     pub docker_working_dir: String,
+    pub forgotten_secret_refs: Vec<String>,
+    pub pending_delete_id: Option<String>,
     pub validation_error: Option<String>,
 }
 
@@ -216,6 +224,7 @@ impl Default for ProfileEditorState {
             tags: String::new(),
             kind: ProfileKindChoice::default(),
             local_shell: String::new(),
+            local_args: String::new(),
             local_working_dir: String::new(),
             ssh_host: String::new(),
             ssh_port: String::new(),
@@ -251,6 +260,9 @@ impl Default for ProfileEditorState {
             script_expect_draft: String::new(),
             script_send_draft: String::new(),
             script_is_regex_draft: false,
+            script_delay_ms_draft: String::new(),
+            script_append_newline_draft: true,
+            script_secret_ref_draft: String::new(),
             tunnels: Vec::new(),
             tunnel_name_draft: String::new(),
             tunnel_dir_draft: TunnelDirection::Local,
@@ -258,6 +270,8 @@ impl Default for ProfileEditorState {
             tunnel_bind_port_draft: String::new(),
             tunnel_target_host_draft: String::new(),
             tunnel_target_port_draft: String::new(),
+            tunnel_standalone_draft: false,
+            tunnel_hold_grace_draft: String::new(),
             serial_port: String::new(),
             serial_baud_rate: String::new(),
             serial_data_bits: 8,
@@ -276,6 +290,8 @@ impl Default for ProfileEditorState {
             docker_shell: String::new(),
             docker_user: String::new(),
             docker_working_dir: String::new(),
+            forgotten_secret_refs: Vec::new(),
+            pending_delete_id: None,
             validation_error: None,
         }
     }
@@ -353,10 +369,13 @@ impl ProfileEditorState {
 
         match &profile.target {
             ProfileTarget::LocalShell {
-                shell, working_dir, ..
+                shell,
+                args,
+                working_dir,
             } => {
                 next.kind = ProfileKindChoice::LocalShell;
                 next.local_shell = shell.clone().unwrap_or_default();
+                next.local_args = format_shell_args(args);
                 next.local_working_dir = working_dir
                     .as_ref()
                     .map(|p| p.display().to_string())
@@ -509,11 +528,18 @@ impl ProfileEditorState {
     pub fn close(&mut self) {
         self.open = false;
         self.connection_menu_open = false;
-        self.secret_draft.clear();
-        self.socks_proxy.secret_draft.clear();
-        self.http_proxy.secret_draft.clear();
+        self.secret_draft.zeroize();
+        self.socks_proxy.secret_draft.zeroize();
+        self.http_proxy.secret_draft.zeroize();
+        self.forgotten_secret_refs.clear();
+        self.pending_delete_id = None;
         self.jump_custom_open = false;
         self.jump_custom_draft.clear();
+        self.script_delay_ms_draft.clear();
+        self.script_append_newline_draft = true;
+        self.script_secret_ref_draft.clear();
+        self.tunnel_standalone_draft = false;
+        self.tunnel_hold_grace_draft.clear();
         self.validation_error = None;
     }
 
@@ -606,20 +632,37 @@ impl ProfileEditorState {
 
     pub fn add_login_script_step(&mut self) -> Result<(), String> {
         let send = self.script_send_draft.trim().to_string();
-        if send.is_empty() && self.script_expect_draft.trim().is_empty() {
-            return Err("Provide expect or send text for login script step".to_string());
+        let secret_ref = {
+            let trimmed = self.script_secret_ref_draft.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        if send.is_empty() && self.script_expect_draft.trim().is_empty() && secret_ref.is_none() {
+            return Err("Provide expect, send text, or a Vault secret ref for login script step".to_string());
         }
+        let delay_ms: u64 = {
+            let trimmed = self.script_delay_ms_draft.trim();
+            if trimmed.is_empty() {
+                0
+            } else {
+                trimmed
+                    .parse()
+                    .map_err(|_| "Login script delay (ms) must be a non-negative integer".to_string())?
+            }
+        };
         self.login_scripts.push(LoginScriptStep {
             expect: self.script_expect_draft.clone(),
             send,
             is_regex: self.script_is_regex_draft,
-            append_newline: true,
-            delay_ms: 0,
-            secret_ref: None,
+            append_newline: self.script_append_newline_draft,
+            delay_ms,
+            secret_ref,
         });
         self.script_expect_draft.clear();
         self.script_send_draft.clear();
         self.script_is_regex_draft = false;
+        self.script_delay_ms_draft.clear();
+        self.script_append_newline_draft = true;
+        self.script_secret_ref_draft.clear();
         self.validation_error = None;
         Ok(())
     }
@@ -660,6 +703,16 @@ impl ProfileEditorState {
                 .ok_or_else(|| "Tunnel target port must be 1..=65535".to_string())?;
             (Some(th.to_string()), Some(tp))
         };
+        let hold_grace_secs: Option<u64> = {
+            let trimmed = self.tunnel_hold_grace_draft.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.parse().map_err(|_| {
+                    "Tunnel hold grace (sec) must be a non-negative integer".to_string()
+                })?)
+            }
+        };
 
         let mut rule = TunnelRule::local(
             name,
@@ -671,10 +724,14 @@ impl ProfileEditorState {
         rule.bind_host = bind_host;
         rule.target_host = target_host;
         rule.target_port = target_port;
+        rule.standalone = self.tunnel_standalone_draft;
+        rule.hold_grace_secs = hold_grace_secs;
         self.tunnels.push(rule);
         self.tunnel_name_draft.clear();
         self.tunnel_bind_port_draft.clear();
         self.tunnel_target_port_draft.clear();
+        self.tunnel_standalone_draft = false;
+        self.tunnel_hold_grace_draft.clear();
         self.validation_error = None;
         Ok(())
     }
@@ -714,11 +771,7 @@ impl ProfileEditorState {
                 {
                     let wd = self.local_working_dir.trim();
                     *working_dir = (!wd.is_empty()).then(|| PathBuf::from(wd));
-                    if let Some(prev) = existing
-                        && let ProfileTarget::LocalShell { args: prev_args, .. } = &prev.target
-                    {
-                        *args = prev_args.clone();
-                    }
+                    *args = parse_shell_args(&self.local_args);
                 }
                 p.group = group;
                 p.tags = tags;
@@ -1057,6 +1110,9 @@ impl ProfileEditorState {
             }
         }
 
+        self.secret_draft.zeroize();
+        self.socks_proxy.secret_draft.zeroize();
+        self.http_proxy.secret_draft.zeroize();
         self.validation_error = None;
         Ok(SavedProfileDraft {
             profile,
@@ -1325,23 +1381,40 @@ impl ProfileEditorState {
 
         let left_footer: Element<'a, Message, Theme, iced::Renderer> =
             if let Some(pid) = &self.editing_id {
-                button(text("Delete").size(FONT_BODY))
-                    .padding([7, 14])
-                    .style(pill_button_style(chrome, PillTone::Danger))
-                    .on_press(Message::ProfileDelete(pid.clone()))
+                if self.pending_delete_id.as_deref() == Some(pid.as_str()) {
+                    row![
+                        text("Delete this profile?").size(FONT_META).color(chrome.danger),
+                        button(text("Cancel").size(FONT_META))
+                            .padding([6, 10])
+                            .style(pill_button_style(chrome, PillTone::Subtle))
+                            .on_press(Message::ProfileCancelDelete),
+                        button(text("Confirm Delete").size(FONT_META).font(ui_font_medium()))
+                            .padding([6, 12])
+                            .style(pill_button_style(chrome, PillTone::Danger))
+                            .on_press(Message::ProfileDelete(pid.clone())),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
                     .into()
+                } else {
+                    button(text("Delete").size(FONT_BODY))
+                        .padding([7, 14])
+                        .style(pill_button_style(chrome, PillTone::Danger))
+                        .on_press(Message::ProfileRequestDelete(pid.clone()))
+                        .into()
+                }
             } else {
                 space::horizontal().width(Length::Shrink).into()
             };
         let right_footer = row![
-            button(text("Save").size(FONT_BODY).font(ui_font_medium()))
-                .padding([7, 18])
-                .style(pill_button_style(chrome, PillTone::Primary))
-                .on_press(Message::ProfileSave),
             button(text("Cancel").size(FONT_BODY).font(ui_font_medium()))
                 .padding([7, 16])
                 .style(pill_button_style(chrome, PillTone::Subtle))
                 .on_press(Message::CloseProfileEditor),
+            button(text("Save").size(FONT_BODY).font(ui_font_medium()))
+                .padding([7, 18])
+                .style(pill_button_style(chrome, PillTone::Primary))
+                .on_press(Message::ProfileSave),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -2386,19 +2459,6 @@ impl ProfileEditorState {
         };
 
         let mut col = column![
-            field_stack(
-                "ProxyCommand",
-                form_input(
-                    "e.g. cloudflared access ssh --hostname %h",
-                    &self.proxy_command,
-                    Message::ProfileFormProxyCommandChanged,
-                    chrome,
-                )
-                .font(mono_font())
-                .width(Length::Fill)
-                .into(),
-                chrome,
-            ),
             keepalive_row,
             tabby_switch(
                 self.forward_agent,
@@ -2455,6 +2515,19 @@ impl ProfileEditorState {
                     "Optional shell path (default OS shell)",
                     &self.local_shell,
                     Message::ProfileFormLocalShellChanged,
+                    chrome,
+                )
+                .font(mono_font())
+                .width(Length::Fill)
+                .into(),
+                chrome,
+            ),
+            field_stack(
+                "Arguments",
+                form_input(
+                    "Optional shell CLI arguments (e.g. -l --noprofile)",
+                    &self.local_args,
+                    Message::ProfileFormLocalArgsChanged,
                     chrome,
                 )
                 .font(mono_font())
@@ -2524,51 +2597,112 @@ impl ProfileEditorState {
                 .into()
         };
 
-        let in_track = container(
-            row![
+        let data_bits_track = segmented_track(
+            [5_u8, 6, 7, 8].into_iter().map(|bits| {
+                centered_tile_btn(
+                    match bits {
+                        5 => "5",
+                        6 => "6",
+                        7 => "7",
+                        _ => "8",
+                    },
+                    self.serial_data_bits == bits,
+                    Message::ProfileFormSerialDataBitsChanged(bits),
+                    chrome,
+                )
+            }),
+            chrome,
+        );
+        let parity_track = segmented_track(
+            [
+                ("None", SerialParity::None),
+                ("Odd", SerialParity::Odd),
+                ("Even", SerialParity::Even),
+            ]
+            .into_iter()
+            .map(|(label, choice)| {
+                centered_tile_btn(
+                    label,
+                    self.serial_parity == choice,
+                    Message::ProfileFormSerialParityChanged(choice),
+                    chrome,
+                )
+            }),
+            chrome,
+        );
+        let stop_bits_track = segmented_track(
+            [("1", 1_u8), ("2", 2_u8)].into_iter().map(|(label, bits)| {
+                centered_tile_btn(
+                    label,
+                    self.serial_stop_bits == bits,
+                    Message::ProfileFormSerialStopBitsChanged(bits),
+                    chrome,
+                )
+            }),
+            chrome,
+        );
+        let flow_track = segmented_track(
+            [
+                ("None", SerialFlowControl::None),
+                ("Software", SerialFlowControl::Software),
+                ("Hardware", SerialFlowControl::Hardware),
+            ]
+            .into_iter()
+            .map(|(label, choice)| {
+                centered_tile_btn(
+                    label,
+                    self.serial_flow_control == choice,
+                    Message::ProfileFormSerialFlowControlChanged(choice),
+                    chrome,
+                )
+            }),
+            chrome,
+        );
+        let newline_track = segmented_track(
+            [
+                ("CR", NewlineMode::Cr),
+                ("LF", NewlineMode::Lf),
+                ("CRLF", NewlineMode::CrLf),
+                ("Keep", NewlineMode::Keep),
+            ]
+            .into_iter()
+            .map(|(label, choice)| {
+                centered_tile_btn(
+                    label,
+                    self.serial_newline_mode == choice,
+                    Message::ProfileFormSerialNewlineModeChanged(choice),
+                    chrome,
+                )
+            }),
+            chrome,
+        );
+
+        let in_track = segmented_track(
+            [
                 serial_in_btn("Text", SerialInputMode::Text, self.serial_input_mode, chrome),
                 serial_in_btn("Readline", SerialInputMode::Readline, self.serial_input_mode, chrome),
                 serial_in_btn("Hex", SerialInputMode::HexBytes, self.serial_input_mode, chrome),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-        )
-        .padding(3)
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(chrome.input_bg)),
-            border: Border {
-                color: chrome.border_subtle,
-                width: 1.0,
-                radius: 5.0.into(),
-            },
-            ..Default::default()
-        });
+            ],
+            chrome,
+        );
 
-        let out_track = container(
-            row![
+        let out_track = segmented_track(
+            [
                 serial_out_btn("Text", SerialOutputMode::Text, self.serial_output_mode, chrome),
                 serial_out_btn("Hexdump", SerialOutputMode::Hexdump, self.serial_output_mode, chrome),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-        )
-        .padding(3)
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(chrome.input_bg)),
-            border: Border {
-                color: chrome.border_subtle,
-                width: 1.0,
-                radius: 5.0.into(),
-            },
-            ..Default::default()
-        });
+            ],
+            chrome,
+        );
 
         column![
             port_baud_row,
-            field_stack("Input mode", in_track.into(), chrome),
-            field_stack("Output mode", out_track.into(), chrome),
+            field_stack("Data bits", data_bits_track, chrome),
+            field_stack("Parity", parity_track, chrome),
+            field_stack("Stop bits", stop_bits_track, chrome),
+            field_stack("Flow control", flow_track, chrome),
+            field_stack("Newline mode", newline_track, chrome),
+            field_stack("Input mode", in_track, chrome),
+            field_stack("Output mode", out_track, chrome),
         ]
         .spacing(14)
         .width(Length::Fill)
@@ -2765,13 +2899,48 @@ impl ProfileEditorState {
         let mut col = column![
             draft_inputs,
             row![
-                apple_checkbox(
-                    self.script_is_regex_draft,
-                    "Match Expect as regular expression",
-                    Message::ProfileFormScriptRegexToggled,
+                form_input(
+                    "Delay (ms)",
+                    &self.script_delay_ms_draft,
+                    Message::ProfileFormScriptDelayChanged,
                     chrome,
-                ),
-                space::horizontal(),
+                )
+                .font(mono_font())
+                .width(Length::Fixed(104.0)),
+                form_input(
+                    "Optional Vault secret_ref",
+                    &self.script_secret_ref_draft,
+                    Message::ProfileFormScriptSecretRefChanged,
+                    chrome,
+                )
+                .font(mono_font())
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
+            row![
+                container(
+                    row![
+                        apple_checkbox(
+                            self.script_is_regex_draft,
+                            "Match Expect as regular expression",
+                            Message::ProfileFormScriptRegexToggled,
+                            chrome,
+                        ),
+                        apple_checkbox(
+                            self.script_append_newline_draft,
+                            "Append newline",
+                            Message::ProfileFormScriptAppendNewlineToggled,
+                            chrome,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .wrap()
+                    .vertical_spacing(6),
+                )
+                .width(Length::Fill),
                 button(text("+ Add Step").size(FONT_META).font(ui_font_medium()))
                     .padding([5, 11])
                     .style(pill_button_style(chrome, PillTone::Subtle))
@@ -2779,9 +2948,7 @@ impl ProfileEditorState {
             ]
             .spacing(8)
             .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(6),
+            .align_y(Alignment::Center),
         ]
         .spacing(10)
         .width(Length::Fill);
@@ -2826,7 +2993,17 @@ impl ProfileEditorState {
         chrome: ChromePalette,
         compact: bool,
     ) -> Element<'a, Message, Theme, iced::Renderer> {
-        let name_host_row: Element<'a, Message, Theme, iced::Renderer> = if compact {
+        let show_target = self.tunnel_dir_draft != TunnelDirection::Dynamic;
+        let name_host_row: Element<'a, Message, Theme, iced::Renderer> = if !show_target {
+            form_input(
+                "Tunnel name",
+                &self.tunnel_name_draft,
+                Message::ProfileFormTunnelNameChanged,
+                chrome,
+            )
+            .width(Length::Fill)
+            .into()
+        } else if compact {
             column![
                 form_input(
                     "Tunnel name",
@@ -2869,16 +3046,46 @@ impl ProfileEditorState {
             .into()
         };
 
-        let mut col = column![
-            name_host_row,
-            row![
-                form_input(
-                    "Bind port",
-                    &self.tunnel_bind_port_draft,
-                    Message::ProfileFormTunnelBindPortChanged,
+        let dir_track = segmented_track(
+            [
+                ("Local (-L)", TunnelDirection::Local),
+                ("Remote (-R)", TunnelDirection::Remote),
+                ("Dynamic (-D)", TunnelDirection::Dynamic),
+            ]
+            .into_iter()
+            .map(|(label, dir)| {
+                centered_tile_btn(
+                    label,
+                    self.tunnel_dir_draft == dir,
+                    Message::ProfileFormTunnelDirectionChanged(dir),
                     chrome,
                 )
-                .width(Length::Fixed(92.0)),
+            }),
+            chrome,
+        );
+
+        let mut port_row = row![
+            form_input(
+                "Bind host (127.0.0.1)",
+                &self.tunnel_bind_host_draft,
+                Message::ProfileFormTunnelBindHostChanged,
+                chrome,
+            )
+            .font(mono_font())
+            .width(Length::Fixed(132.0)),
+            form_input(
+                "Bind port",
+                &self.tunnel_bind_port_draft,
+                Message::ProfileFormTunnelBindPortChanged,
+                chrome,
+            )
+            .width(Length::Fixed(92.0)),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+        if self.tunnel_dir_draft != TunnelDirection::Dynamic {
+            port_row = port_row.push(
                 form_input(
                     "Target port",
                     &self.tunnel_target_port_draft,
@@ -2886,7 +3093,34 @@ impl ProfileEditorState {
                     chrome,
                 )
                 .width(Length::Fixed(92.0)),
-                space::horizontal(),
+            );
+        }
+        let port_row = port_row
+            .push(
+                form_input(
+                    "Hold grace (sec)",
+                    &self.tunnel_hold_grace_draft,
+                    Message::ProfileFormTunnelHoldGraceChanged,
+                    chrome,
+                )
+                .font(mono_font())
+                .width(Length::Fixed(112.0)),
+            )
+            .wrap()
+            .vertical_spacing(6);
+
+        let mut col = column![
+            field_stack("Direction", dir_track, chrome),
+            name_host_row,
+            port_row,
+            row![
+                container(apple_checkbox(
+                    self.tunnel_standalone_draft,
+                    "Standalone background service",
+                    Message::ProfileFormTunnelStandaloneToggled,
+                    chrome,
+                ))
+                .width(Length::Fill),
                 button(text("+ Add Tunnel").size(FONT_META).font(ui_font_medium()))
                     .padding([5, 11])
                     .style(pill_button_style(chrome, PillTone::Subtle))
@@ -2894,9 +3128,7 @@ impl ProfileEditorState {
             ]
             .spacing(8)
             .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(6),
+            .align_y(Alignment::Center),
         ]
         .spacing(10)
         .width(Length::Fill);
@@ -2911,18 +3143,25 @@ impl ProfileEditorState {
             col = col.push(hairline_h(chrome));
             let total = self.tunnels.len();
             for (idx, tr) in self.tunnels.iter().enumerate() {
-                let desc = format!(
-                    "{}: {}:{} -> {}:{}",
-                    match tr.direction {
-                        TunnelDirection::Local => "Local (-L)",
-                        TunnelDirection::Remote => "Remote (-R)",
-                        TunnelDirection::Dynamic => "SOCKS5 (-D)",
-                    },
-                    tr.bind_host,
-                    tr.bind_port,
-                    tr.target_host.as_deref().unwrap_or("*"),
-                    tr.target_port.unwrap_or(0)
-                );
+                let desc = match tr.direction {
+                    TunnelDirection::Dynamic => {
+                        format!("SOCKS5 (-D): {}:{}", tr.bind_host, tr.bind_port)
+                    }
+                    TunnelDirection::Local => format!(
+                        "Local (-L): {}:{} -> {}:{}",
+                        tr.bind_host,
+                        tr.bind_port,
+                        tr.target_host.as_deref().unwrap_or("*"),
+                        tr.target_port.unwrap_or(0)
+                    ),
+                    TunnelDirection::Remote => format!(
+                        "Remote (-R): {}:{} -> {}:{}",
+                        tr.bind_host,
+                        tr.bind_port,
+                        tr.target_host.as_deref().unwrap_or("*"),
+                        tr.target_port.unwrap_or(0)
+                    ),
+                };
                 col = col.push(
                     row![
                         column![
@@ -3024,6 +3263,89 @@ fn centered_tile_btn<'a>(
         .style(tabby_auth_tile_style(chrome, active))
         .on_press(on_press)
         .into()
+}
+
+fn segmented_track<'a>(
+    items: impl IntoIterator<Item = Element<'a, Message, Theme, iced::Renderer>>,
+    chrome: ChromePalette,
+) -> Element<'a, Message, Theme, iced::Renderer> {
+    container(row(items).spacing(2).width(Length::Fill))
+        .padding(3)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(chrome.input_bg)),
+            border: Border {
+                color: chrome.border_subtle,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Splits a shell CLI argument string cleanly, honoring single and double quotes.
+pub fn parse_shell_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some('"') if ch == '\\' => {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`')
+                {
+                    cur.push(chars.next().expect("peeked"));
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                in_token = true;
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None if ch == '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            None => {
+                in_token = true;
+                cur.push(ch);
+            }
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
+fn format_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+                let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn serial_in_btn<'a>(

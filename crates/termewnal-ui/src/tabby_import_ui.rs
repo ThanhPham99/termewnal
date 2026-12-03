@@ -39,6 +39,7 @@ pub struct TabbyCredentialPromptRow {
 pub struct TabbyImportSummary {
     pub source_path: PathBuf,
     pub added_count: usize,
+    pub added_quick_commands_count: usize,
     pub skipped_duplicate_count: usize,
     pub imported_tunnel_count: usize,
     pub skipped_unsupported_count: usize,
@@ -137,6 +138,7 @@ impl TabbyImportUiState {
         self.summary = Some(TabbyImportSummary {
             source_path,
             added_count: outcome.added_count,
+            added_quick_commands_count: outcome.added_quick_commands_count,
             skipped_duplicate_count: outcome.skipped_duplicate_count,
             imported_tunnel_count: outcome.imported_tunnel_count,
             skipped_unsupported_count: outcome.skipped_unsupported_count,
@@ -287,9 +289,10 @@ impl TabbyImportUiState {
         let mut section = column![
             hairline_h(chrome),
             text(format!(
-                "Imported {} profile(s), {} tunnel(s) (skipped {} duplicate(s), {} unsupported).",
+                "Imported {} profile(s), {} tunnel(s), {} quick command(s) (skipped {} duplicate(s), {} unsupported).",
                 summary.added_count,
                 summary.imported_tunnel_count,
+                summary.added_quick_commands_count,
                 summary.skipped_duplicate_count,
                 summary.skipped_unsupported_count
             ))
@@ -383,9 +386,7 @@ fn view_credential_row<'a>(
         action_elem,
     ]
     .spacing(6)
-    .align_y(Alignment::Center)
-    .wrap()
-    .vertical_spacing(6);
+    .align_y(Alignment::Center);
 
     let mut entry_col = column![
         text(format!(

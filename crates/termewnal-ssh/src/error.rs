@@ -70,6 +70,14 @@ pub enum SshError {
         reason: String,
     },
 
+    /// SOCKS5 or HTTP `CONNECT` proxy rejected authentication credentials.
+    #[error("proxy authentication failed for {proxy_host}:{proxy_port}: {reason}")]
+    ProxyAuthFailed {
+        proxy_host: String,
+        proxy_port: u16,
+        reason: String,
+    },
+
     /// Session channel, PTY request, or shell startup failure.
     #[error("SSH channel error: {0}")]
     Channel(String),
@@ -163,7 +171,6 @@ fn is_drop_message(msg: &str) -> bool {
         || lower.contains("broken pipe")
         || lower.contains("timed out")
         || lower.contains("timeout")
-        || lower.contains("subsystem")
         || lower.contains("disconnected")
         || lower.contains("connection")
 }

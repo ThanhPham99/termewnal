@@ -983,12 +983,7 @@ impl SupervisorActor {
                             initial_output,
                         },
                         Err(err @ SshError::HostKeyMismatch { .. }) => ConnectOutcome::FatalMitm(err),
-                        Err(err @ (SshError::HostKeyRejected { .. } | SshError::InteractiveCancelled)) => {
-                            ConnectOutcome::FatalStop(Some(err.to_string()))
-                        }
-                        Err(err @ (SshError::AuthenticationFailed { .. } | SshError::KeyPassphraseRequired { .. } | SshError::KeyLoad { .. }))
-                            if !self.has_connected_once =>
-                        {
+                        Err(err) if !err.is_connection_error() => {
                             ConnectOutcome::FatalStop(Some(err.to_string()))
                         }
                         Err(err) => ConnectOutcome::RetryableError(err.to_string()),

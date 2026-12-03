@@ -121,6 +121,7 @@ fn tofu_prompt_accept_and_reject_resolve_host_key_decisions_and_clear_modal() {
                 port: 22,
                 key_type: "ssh-ed25519".to_string(),
                 fingerprint_sha256: "SHA256:testfingerprint1".to_string(),
+                existing_other_algorithms: Vec::new(),
             },
             responder: Arc::new(Mutex::new(Some(tx1))),
         },
@@ -152,6 +153,7 @@ fn tofu_prompt_accept_and_reject_resolve_host_key_decisions_and_clear_modal() {
                 port: 22,
                 key_type: "ssh-ed25519".to_string(),
                 fingerprint_sha256: "SHA256:testfingerprint2".to_string(),
+                existing_other_algorithms: Vec::new(),
             },
             responder: Arc::new(Mutex::new(Some(tx2))),
         },
@@ -258,8 +260,8 @@ fn interactive_2fa_prompt_updates_drafts_submits_answers_and_supports_cancel() {
     });
     let _ = state.update(Message::SubmitSshAuthPrompt(sid));
 
-    let answers = rx1.try_recv().unwrap().expect("submitted answers");
-    let plain: Vec<String> = answers.into_iter().map(|z| (*z).clone()).collect();
+    let reply = rx1.try_recv().unwrap().expect("submitted answers");
+    let plain: Vec<String> = reply.answers.into_iter().map(|z| (*z).clone()).collect();
     assert_eq!(plain, vec!["1234".to_string(), "654321".to_string()]);
     assert!(state.ssh_ui().active_auth_prompt().is_none());
 
@@ -272,6 +274,11 @@ fn interactive_2fa_prompt_updates_drafts_submits_answers_and_supports_cancel() {
             prompt: SshAuthPrompt::Password {
                 username: "secops".to_string(),
                 host: "vault.internal".to_string(),
+                attempt: 1,
+                max_attempts: 3,
+                failure_reason: None,
+                can_remember: true,
+                default_remember: false,
             },
             responder: Arc::new(Mutex::new(Some(tx2))),
         },
@@ -1119,6 +1126,7 @@ fn mitm_blocked_persists_after_dismiss_and_prompts_scope_per_pane_and_window() {
                 port: 22,
                 key_type: "ssh-ed25519".to_string(),
                 fingerprint_sha256: "SHA256:hostA".to_string(),
+                existing_other_algorithms: Vec::new(),
             },
             responder: Arc::new(Mutex::new(Some(tofu_tx))),
         },
@@ -1131,6 +1139,11 @@ fn mitm_blocked_persists_after_dismiss_and_prompts_scope_per_pane_and_window() {
             prompt: SshAuthPrompt::Password {
                 username: "ops".to_string(),
                 host: "10.10.0.2".to_string(),
+                attempt: 1,
+                max_attempts: 3,
+                failure_reason: None,
+                can_remember: true,
+                default_remember: false,
             },
             responder: Arc::new(Mutex::new(Some(auth_tx))),
         },
@@ -1160,4 +1173,118 @@ fn mitm_blocked_persists_after_dismiss_and_prompts_scope_per_pane_and_window() {
     );
     drop(state.view(win_a));
     drop(state.view(win_b));
+}
+
+#[test]
+fn ssh_auth_retry_remember_toggle_mitm_dismiss_and_profile_refresh() {
+    let temp = TempDir::new().unwrap();
+    let mut profile = Profile::ssh(
+        "Retry Host",
+        "10.0.0.10",
+        22,
+        "ops",
+        SshAuthMethod::Password {
+            vault_secret_ref: Some("ssh/retry".to_string()),
+        },
+    );
+    profile.id = "prof-retry-1".to_string();
+    let paths = ConfigPaths::from_root(temp.path());
+    termewnal_core::save_profiles(
+        &paths,
+        &termewnal_core::ProfilesConfig {
+            schema_version: 1,
+            groups: Vec::new(),
+            profiles: vec![profile.clone()],
+        },
+    )
+    .unwrap();
+    let mut state = super::common::boot_test_app(paths).unwrap();
+    let _ = state.update(Message::RestoreSshProfile(profile.clone()));
+    let win = window::Id::unique();
+    let sid = state.active_session_id().unwrap();
+    let gen_id = state.ssh_session(sid).unwrap().ssh_generation();
+
+    // 1. Auth retry prompt carries failure reason and toggles remember_in_vault.
+    let (tx, mut rx) = oneshot::channel();
+    let _ = state.update(Message::SshEvent {
+        session_id: sid,
+        event: SshUiEvent::AuthPrompt {
+            generation: gen_id,
+            prompt: SshAuthPrompt::Password {
+                username: "ops".to_string(),
+                host: "10.0.0.10".to_string(),
+                attempt: 2,
+                max_attempts: 3,
+                failure_reason: Some("Server rejected stored password".to_string()),
+                can_remember: true,
+                default_remember: true,
+            },
+            responder: Arc::new(Mutex::new(Some(tx))),
+        },
+    });
+    assert_eq!(state.ssh_ui().auth_remember_for_session(sid), Some(true));
+    let _ = state.update(Message::SshAuthRememberToggled {
+        session_id: sid,
+        remember: false,
+    });
+    assert_eq!(state.ssh_ui().auth_remember_for_session(sid), Some(false));
+    let _ = state.update(Message::SshAuthRememberToggled {
+        session_id: sid,
+        remember: true,
+    });
+    let _ = state.update(Message::SshAuthInputChanged {
+        session_id: sid,
+        index: 0,
+        value: "updated-pass".to_string(),
+    });
+    drop(state.view(win));
+    let _ = state.update(Message::SubmitSshAuthPrompt(sid));
+    let reply = rx.try_recv().unwrap().expect("reply expected");
+    assert!(reply.remember_in_vault);
+    assert_eq!(reply.answers[0].as_str(), "updated-pass");
+
+    // 2. DismissMitmAlert clears mitm_blocked so the session is no longer permanently blocked.
+    let _ = state.update(Message::SshEvent {
+        session_id: sid,
+        event: SshUiEvent::MitmBlocked {
+            generation: gen_id,
+            alert: MitmAlert {
+                session_id: sid,
+                host: "10.0.0.10".to_string(),
+                port: 22,
+                line: 1,
+                key_type: "ssh-ed25519".to_string(),
+                expected_fingerprint: "SHA256:old".to_string(),
+                received_fingerprint: "SHA256:new".to_string(),
+            },
+        },
+    });
+    assert!(state.ssh_session(sid).unwrap().is_mitm_blocked());
+    let _ = state.update(Message::DismissMitmAlert(sid));
+    assert!(state.ssh_session(sid).unwrap().is_mitm_blocked());
+    let _ = state.update(Message::ResetMitmBlock(sid));
+    assert!(!state.ssh_session(sid).unwrap().is_mitm_blocked());
+
+    // 3. Editing & saving the profile updates open SSH tab's target/spec immediately.
+    let mut updated = profile.clone();
+    if let termewnal_core::ProfileTarget::Ssh {
+        host,
+        port,
+        username,
+        ..
+    } = &mut updated.target
+    {
+        *host = "10.0.0.99".to_string();
+        *port = 2222;
+        *username = "admin".to_string();
+    }
+    let _ = state.update(Message::OpenEditProfileModal(profile.id.clone()));
+    let _ = state.update(Message::ProfileFormHostChanged("10.0.0.99".to_string()));
+    let _ = state.update(Message::ProfileFormPortChanged("2222".to_string()));
+    let _ = state.update(Message::ProfileFormUsernameChanged("admin".to_string()));
+    let _ = state.update(Message::ProfileSave);
+    let refreshed = state.ssh_session(sid).unwrap();
+    assert_eq!(refreshed.target().host, "10.0.0.99");
+    assert_eq!(refreshed.target().port, 2222);
+    assert_eq!(refreshed.target().username, "admin");
 }

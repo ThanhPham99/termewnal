@@ -1,4 +1,4 @@
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{button, column, container, row, text, tooltip};
 use iced::{Alignment, Background, Color, Element, Length, Theme};
 use termewnal_core::ThemePalette;
 use termewnal_ssh::TransportStatus;
@@ -6,8 +6,8 @@ use termewnal_ssh::TransportStatus;
 use crate::app::{Message, SessionId};
 use crate::sidebar::{ActiveTunnelEntry, TunnelRuntimeState};
 use crate::ui_theme::{
-    ChromePalette, FONT_META, PillTone, ViewportTier, badge_pill, hairline_h, mono_font,
-    pill_button_style, status_dot, ui_font_medium,
+    ChromePalette, FONT_META, PillTone, ViewportTier, badge_pill, chrome_tooltip, hairline_h,
+    mono_font, pill_button_style, status_dot, ui_font_medium,
 };
 
 /// Kind of active terminal `Session` shown in the bottom Status Bar.
@@ -184,6 +184,8 @@ pub struct StatusBarSnapshot {
     pub tunnel_notice: Option<StatusRecoveryNotice>,
     pub sftp_notice: Option<StatusRecoveryNotice>,
     pub zmodem_notice: Option<String>,
+    pub zmodem_active_session: Option<SessionId>,
+    pub is_logging: bool,
     pub last_error: Option<String>,
 }
 
@@ -384,7 +386,7 @@ pub fn render_status_bar_responsive(
             SessionKindLabel::Ssh | SessionKindLabel::Serial | SessionKindLabel::Telnet,
             _,
             TransportStatus::Connected { .. },
-        )) => chrome.accent,
+        )) => chrome.success,
         Some((
             SessionKindLabel::Ssh | SessionKindLabel::Serial | SessionKindLabel::Telnet,
             _,
@@ -407,6 +409,7 @@ pub fn render_status_bar_responsive(
             text(snapshot.session_text())
                 .size(FONT_META)
                 .font(mono_font())
+                .wrapping(iced::widget::text::Wrapping::None)
                 .color(chrome.text_primary),
         ]
         .spacing(6)
@@ -432,6 +435,14 @@ pub fn render_status_bar_responsive(
             ));
         }
     }
+    if snapshot.is_logging {
+        left_items.push(badge_pill(
+            "REC",
+            chrome.danger,
+            chrome.danger_soft,
+            Color::TRANSPARENT,
+        ));
+    }
     if let Some(znotice) = &snapshot.zmodem_notice {
         left_items.push(badge_pill(
             znotice.clone(),
@@ -439,6 +450,15 @@ pub fn render_status_bar_responsive(
             chrome.accent_soft,
             chrome.border_subtle,
         ));
+    }
+    if let Some(zsid) = snapshot.zmodem_active_session {
+        left_items.push(
+            button(text("Cancel").size(FONT_META))
+                .padding([3, 7])
+                .style(pill_button_style(chrome, PillTone::Danger))
+                .on_press(Message::CancelZmodem(zsid))
+                .into(),
+        );
     }
 
     let transport_color = match snapshot
@@ -469,25 +489,40 @@ pub fn render_status_bar_responsive(
         _ => chrome.text_secondary,
     };
 
-    let transport_label = row![
-        status_dot(transport_color),
-        text(snapshot.transport_text())
-            .size(FONT_META)
-            .font(mono_font())
-            .color(transport_color),
-    ]
-    .spacing(5)
-    .align_y(Alignment::Center);
-
     let transport_widget: Element<'static, Message, Theme, iced::Renderer> =
         if snapshot.shows_probe_control() {
-            button(transport_label)
+            chrome_tooltip(
+                button(
+                    row![
+                        status_dot(transport_color),
+                        text(snapshot.transport_text())
+                            .size(FONT_META)
+                            .font(mono_font()),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
                 .padding([4, 8])
                 .style(pill_button_style(chrome, PillTone::Ghost))
-                .on_press(Message::StatusBarAction(StatusBarAction::ProbeAll))
-                .into()
+                .on_press(Message::StatusBarAction(StatusBarAction::ProbeAll)),
+                "Probe SSH/network reachability",
+                tooltip::Position::Top,
+                chrome,
+            )
         } else {
-            container(transport_label).padding([4, 4]).into()
+            container(
+                row![
+                    status_dot(transport_color),
+                    text(snapshot.transport_text())
+                        .size(FONT_META)
+                        .font(mono_font())
+                        .color(transport_color),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 4])
+            .into()
         };
 
     let mut right_items: Vec<Element<'static, Message, Theme, iced::Renderer>> =
@@ -533,23 +568,24 @@ pub fn render_status_bar_responsive(
         chrome.text_secondary
     };
 
-    right_items.push(
+    right_items.push(chrome_tooltip(
         button(
             row![
                 status_dot(tunnel_color),
                 text(snapshot.tunnels_text())
                     .size(FONT_META)
-                    .font(mono_font())
-                    .color(tunnel_color),
+                    .font(mono_font()),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
         )
         .padding([4, 8])
         .style(pill_button_style(chrome, PillTone::Ghost))
-        .on_press(Message::StatusBarAction(StatusBarAction::ToggleTunnelsView))
-        .into(),
-    );
+        .on_press(Message::StatusBarAction(StatusBarAction::ToggleTunnelsView)),
+        "Toggle tunnels view",
+        tooltip::Position::Top,
+        chrome,
+    ));
 
     if let Some(notice) = &snapshot.tunnel_notice {
         right_items.push(render_recovery_pill(notice, chrome));
@@ -569,7 +605,7 @@ pub fn render_status_bar_responsive(
         );
     }
 
-    right_items.push(
+    right_items.push(chrome_tooltip(
         button(
             text(snapshot.transfers_text())
                 .size(FONT_META)
@@ -586,40 +622,48 @@ pub fn render_status_bar_responsive(
         ))
         .on_press(Message::StatusBarAction(
             StatusBarAction::ToggleTransferDrawer,
-        ))
-        .into(),
-    );
+        )),
+        "Toggle transfer queue drawer",
+        tooltip::Position::Top,
+        chrome,
+    ));
 
     if let Some(notice) = &snapshot.sftp_notice {
         right_items.push(render_recovery_pill(notice, chrome));
     }
 
     if snapshot.vault_unlocked {
-        right_items.push(
+        right_items.push(chrome_tooltip(
             button(text("Lock Vault").size(FONT_META).font(ui_font_medium()))
                 .padding([4, 8])
                 .style(pill_button_style(chrome, PillTone::Subtle))
-                .on_press(Message::StatusBarAction(StatusBarAction::LockVault))
-                .into(),
-        );
+                .on_press(Message::StatusBarAction(StatusBarAction::LockVault)),
+            "Lock local Vault",
+            tooltip::Position::Top,
+            chrome,
+        ));
     }
 
-    right_items.push(
+    right_items.push(chrome_tooltip(
         button(text("Settings").size(FONT_META).font(ui_font_medium()))
             .padding([4, 8])
             .style(pill_button_style(chrome, PillTone::Ghost))
-            .on_press(Message::StatusBarAction(StatusBarAction::OpenSettings))
-            .into(),
-    );
-    right_items.push(
+            .on_press(Message::StatusBarAction(StatusBarAction::OpenSettings)),
+        "Open Settings",
+        tooltip::Position::Top,
+        chrome,
+    ));
+    right_items.push(chrome_tooltip(
         button(text("Ctrl+K").size(FONT_META).font(mono_font()))
             .padding([4, 9])
             .style(pill_button_style(chrome, PillTone::Subtle))
             .on_press(Message::StatusBarAction(
                 StatusBarAction::OpenCommandPalette,
-            ))
-            .into(),
-    );
+            )),
+        "Command Palette",
+        tooltip::Position::Top,
+        chrome,
+    ));
 
     let bar_body: Element<'static, Message, Theme, iced::Renderer> = match tier {
         ViewportTier::Compact => {
@@ -640,9 +684,11 @@ pub fn render_status_bar_responsive(
                 .into()
         }
         ViewportTier::Medium | ViewportTier::Wide => {
-            let left = row(left_items).spacing(8).align_y(Alignment::Center);
+            let left = container(row(left_items).spacing(8).align_y(Alignment::Center))
+                .width(Length::Fill)
+                .clip(true);
             let right = row(right_items).spacing(5).align_y(Alignment::Center);
-            row![left, space::horizontal(), right]
+            row![left, right]
                 .spacing(8)
                 .padding([5, 12])
                 .align_y(Alignment::Center)

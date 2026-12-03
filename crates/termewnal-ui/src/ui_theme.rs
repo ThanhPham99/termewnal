@@ -12,7 +12,7 @@ use iced::advanced::{Clipboard, Shell, Widget};
 use iced::overlay::menu;
 use iced::widget::{
     button, checkbox, column, container, mouse_area, opaque, pick_list, progress_bar, row,
-    scrollable, space, stack, text, text_input,
+    scrollable, space, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Point, Rectangle,
@@ -146,16 +146,36 @@ pub fn draw_interactive_divider(
 ) {
     use iced::advanced::renderer::Renderer as _;
 
-    let color = if state.dragging || state.hovered {
+    let active = state.dragging || state.hovered;
+    let color = if active {
         chrome.accent
     } else if base_alpha < 1.0 && base_alpha >= 0.0 {
         mix(chrome.chrome_bg, chrome.hairline, base_alpha)
     } else {
         chrome.hairline
     };
+    let visual_bounds = if active {
+        if bounds.width <= 1.5 {
+            Rectangle {
+                x: bounds.x - 1.0,
+                width: 3.0,
+                ..bounds
+            }
+        } else if bounds.height <= 1.5 {
+            Rectangle {
+                y: bounds.y - 1.0,
+                height: 3.0,
+                ..bounds
+            }
+        } else {
+            bounds
+        }
+    } else {
+        bounds
+    };
     renderer.fill_quad(
         Quad {
-            bounds,
+            bounds: visual_bounds,
             border: Border::default(),
             shadow: Shadow::default(),
             snap: true,
@@ -208,6 +228,7 @@ pub struct ChromePalette {
     pub warning: Color,
     pub warning_soft: Color,
     pub danger: Color,
+    pub danger_fg: Color,
     pub danger_soft: Color,
 }
 
@@ -308,7 +329,7 @@ impl ChromePalette {
             7.0,
         );
 
-        let semantic_bgs = [chrome_bg, panel_bg, well_bg];
+        let semantic_bgs = [term_bg, chrome_bg, panel_bg, well_bg];
         let accent = ensure_contrast_against(raw_accent, &semantic_bgs, 3.1);
         let active_tab_indicator = if is_light {
             accent
@@ -329,6 +350,11 @@ impl ChromePalette {
         let success = ensure_contrast_against(rgb(palette.ansi[2]), &semantic_bgs, 3.1);
         let warning = ensure_contrast_against(rgb(palette.ansi[3]), &semantic_bgs, 3.1);
         let danger = ensure_contrast_against(rgb(palette.ansi[1]), &semantic_bgs, 3.1);
+        let danger_fg = ensure_contrast_against(
+            contrast_pick(danger, Color::from_rgb8(0x0b, 0x0c, 0x10), Color::WHITE),
+            &[danger],
+            4.5,
+        );
         let soft_alpha = if is_light { 0.14 } else { 0.16 };
 
         Self {
@@ -361,6 +387,7 @@ impl ChromePalette {
             warning,
             warning_soft: Color { a: soft_alpha, ..warning },
             danger,
+            danger_fg,
             danger_soft: Color { a: soft_alpha, ..danger },
         }
     }
@@ -386,7 +413,21 @@ pub fn tab_bar_button_style(
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
         let (bg, fg) = if active && danger {
-            (chrome.danger, Color::WHITE)
+            if pressed {
+                (oklch_shift_lightness(chrome.danger, -0.08), chrome.danger_fg)
+            } else if hovered {
+                (oklch_shift_lightness(chrome.danger, 0.05), chrome.danger_fg)
+            } else {
+                (chrome.danger, chrome.danger_fg)
+            }
+        } else if danger {
+            if pressed {
+                (chrome.danger, chrome.danger_fg)
+            } else if hovered {
+                (chrome.danger_soft, chrome.danger)
+            } else {
+                (Color::TRANSPARENT, chrome.danger)
+            }
         } else if pressed {
             (chrome.bg_less_2, chrome.text_emphasis)
         } else if hovered {
@@ -414,9 +455,9 @@ pub fn tab_bar_close_button_style(
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
         let (bg, fg) = if pressed {
-            (oklch_shift_lightness(chrome.danger, -0.08), Color::WHITE)
+            (oklch_shift_lightness(chrome.danger, -0.08), chrome.danger_fg)
         } else if hovered {
-            (chrome.danger, Color::WHITE)
+            (chrome.danger, chrome.danger_fg)
         } else {
             (Color::TRANSPARENT, chrome.text_secondary)
         };
@@ -482,32 +523,38 @@ pub fn pill_button_style(
                 chrome.accent_fg,
                 Color::TRANSPARENT,
             ),
-            PillTone::Danger => {
-                let danger_fg =
-                    contrast_pick(chrome.danger, Color::from_rgb8(0x14, 0x16, 0x1f), Color::WHITE);
-                (
-                    if pressed {
-                        oklch_shift_lightness(chrome.danger, -0.08)
-                    } else if hovered {
-                        oklch_shift_lightness(chrome.danger, 0.05)
-                    } else {
-                        chrome.danger
-                    },
-                    danger_fg,
-                    Color::TRANSPARENT,
-                )
-            }
+            PillTone::Danger => (
+                if pressed {
+                    oklch_shift_lightness(chrome.danger, -0.08)
+                } else if hovered {
+                    oklch_shift_lightness(chrome.danger, 0.05)
+                } else {
+                    chrome.danger
+                },
+                chrome.danger_fg,
+                Color::TRANSPARENT,
+            ),
             PillTone::ActiveAccent => (
                 if pressed {
-                    chrome.bg_more
-                } else if hovered {
                     chrome.bg_less_2
+                } else if hovered {
+                    chrome.secondary_hover
                 } else {
                     chrome.bg_more
                 },
                 chrome.text_primary,
                 chrome.accent,
             ),
+        };
+
+        let bg = if disabled {
+            if bg == Color::TRANSPARENT {
+                Color::TRANSPARENT
+            } else {
+                mix(chrome.chrome_bg, bg, 0.30)
+            }
+        } else {
+            bg
         };
 
         button::Style {
@@ -518,7 +565,11 @@ pub fn pill_button_style(
                 text_color
             },
             border: Border {
-                color: border_color,
+                color: if disabled {
+                    chrome.border_subtle
+                } else {
+                    border_color
+                },
                 width: if border_color == Color::TRANSPARENT {
                     0.0
                 } else {
@@ -541,9 +592,15 @@ pub fn list_row_button_style(
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
         let bg = if selected {
+            if pressed {
+                chrome.bg_less_2
+            } else {
+                chrome.accent_soft
+            }
+        } else if pressed {
             chrome.bg_less_2
-        } else if pressed || hovered {
-            chrome.bg_less_2
+        } else if hovered {
+            chrome.bg_less
         } else {
             Color::TRANSPARENT
         };
@@ -551,15 +608,19 @@ pub fn list_row_button_style(
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: if selected {
-                chrome.accent
+                chrome.text_emphasis
             } else if hovered {
                 chrome.text_emphasis
             } else {
                 chrome.text_primary
             },
             border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
+                color: if selected {
+                    chrome.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if selected { 1.0 } else { 0.0 },
                 radius: 5.0.into(),
             },
             shadow: Shadow::default(),
@@ -607,7 +668,11 @@ pub fn tab_button_style(
             button::Status::Hovered | button::Status::Pressed
         );
         button::Style {
-            background: None,
+            background: if !active && hovered {
+                Some(Background::Color(chrome.bg_less))
+            } else {
+                None
+            },
             text_color: if active || hovered {
                 chrome.text_primary
             } else {
@@ -764,7 +829,7 @@ pub fn apple_checkbox<'a, Msg: 'a>(
 pub fn sheet_header<'a, Msg: Clone + 'a>(
     title: impl Into<String>,
     subtitle: impl Into<String>,
-    _shortcut: Option<&'static str>,
+    shortcut: Option<&'static str>,
     on_close: Msg,
     chrome: ChromePalette,
 ) -> Element<'a, Msg, Theme, iced::Renderer> {
@@ -787,16 +852,48 @@ pub fn sheet_header<'a, Msg: Clone + 'a>(
         );
     }
 
-    row![
-        title_col,
-        button(text("×").size(16.0).font(ui_font()))
-            .padding([3, 9])
-            .style(pill_button_style(chrome, PillTone::Ghost))
-            .on_press(on_close),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .into()
+    let mut header_row = row![title_col].spacing(10).align_y(Alignment::Center);
+    if let Some(sc) = shortcut.filter(|s| !s.is_empty()) {
+        header_row = header_row.push(keycap_pill(sc, chrome));
+    }
+    header_row
+        .push(
+            button(text("×").size(16.0).font(ui_font()))
+                .padding([3, 9])
+                .style(pill_button_style(chrome, PillTone::Ghost))
+                .on_press(on_close),
+        )
+        .into()
+}
+
+/// Wraps `content` in a themed single-line hover tooltip.
+pub fn chrome_tooltip<'a, Msg: 'a>(
+    content: impl Into<Element<'a, Msg, Theme, iced::Renderer>>,
+    label: impl Into<String>,
+    position: tooltip::Position,
+    chrome: ChromePalette,
+) -> Element<'a, Msg, Theme, iced::Renderer> {
+    let tip = container(
+        text(label.into())
+            .size(FONT_META)
+            .font(ui_font())
+            .color(chrome.text_primary),
+    )
+    .padding([4, 8])
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(chrome.panel_bg)),
+        border: Border {
+            color: chrome.border,
+            width: 1.0,
+            radius: 5.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    });
+    tooltip(content, tip, position)
+        .gap(5.0)
+        .snap_within_viewport(true)
+        .into()
 }
 
 /// Tabby `.form-control` input styling (recessed fill, accent blue focus ring).
@@ -899,7 +996,11 @@ pub fn tabby_switch<'a, Msg: Clone + 'a>(
     } else {
         chrome.bg_less_2
     };
-    let knob_color = Color::WHITE;
+    let knob_color = if is_checked {
+        chrome.accent_fg
+    } else {
+        chrome.text_emphasis
+    };
     let knob = container(space::horizontal().width(12).height(12)).style(move |_| container::Style {
         background: Some(Background::Color(knob_color)),
         border: Border {
@@ -916,21 +1017,29 @@ pub fn tabby_switch<'a, Msg: Clone + 'a>(
     let switch_pill = container(track_row)
         .width(Length::Fixed(34.0))
         .height(Length::Fixed(18.0))
-        .padding([3, 3])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(track_bg)),
-            border: Border {
-                radius: 999.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
+        .padding([3, 3]);
 
     let toggle_btn = button(switch_pill)
         .padding(0)
-        .style(move |_, _| button::Style {
-            background: None,
-            ..Default::default()
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if hovered {
+                if is_checked {
+                    oklch_shift_lightness(chrome.accent, 0.05)
+                } else {
+                    chrome.secondary_hover
+                }
+            } else {
+                track_bg
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
         })
         .on_press(on_toggle(!is_checked));
 
@@ -1421,16 +1530,10 @@ pub fn tabby_underline_tab<'a, Msg: Clone + 'a>(
     } else {
         Color::TRANSPARENT
     };
-    let text_color = if active {
-        chrome.text_emphasis
-    } else {
-        chrome.text_muted
-    };
     let content: Element<'a, Msg, Theme, iced::Renderer> = Element::new(BottomUnderline {
         content: text(label)
             .size(12.0)
             .font(ui_font_semibold())
-            .color(text_color)
             .into(),
         gap: 6.0,
         thickness: 2.0,
@@ -1911,7 +2014,7 @@ fn relative_luminance(c: Color) -> f32 {
         + 0.0722 * srgb_to_linear(c.b)
 }
 
-fn contrast_ratio(a: Color, b: Color) -> f32 {
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     let la = relative_luminance(a);
     let lb = relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };

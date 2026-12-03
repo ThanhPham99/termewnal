@@ -69,6 +69,7 @@ impl JumpHopSpec {
             forward_agent: false,
             forward_x11: false,
             x11_display: None,
+            auth_fallback_to_interactive: false,
             login_scripts: Vec::new(),
             nodelay: self.nodelay,
             term_name: "xterm-256color".to_string(),
@@ -278,10 +279,11 @@ pub(crate) async fn connect_chain_parts_with_options(
         Arc::clone(&interaction),
         Arc::clone(&agent_connector),
     )
-    .await?;
+    .await
+    .map_err(|err| annotate_jump_hop_auth_error(err, 1, &config.proxy_jump[0]))?;
     guard.hops.push(first_hop);
 
-    for hop in &config.proxy_jump[1..] {
+    for (idx, hop) in config.proxy_jump[1..].iter().enumerate() {
         let hop_cfg = hop.to_connect_config(fallback_kh);
         let next = match connect_hop_over_prev(
             guard.hops.last().expect("at least one hop exists"),
@@ -296,7 +298,7 @@ pub(crate) async fn connect_chain_parts_with_options(
             Ok(t) => t,
             Err(err) => {
                 guard.teardown_reverse().await;
-                return Err(err);
+                return Err(annotate_jump_hop_auth_error(err, idx + 2, hop));
             }
         };
         guard.hops.push(next);
@@ -358,6 +360,33 @@ async fn connect_hop_over_prev(
         agent_connector,
     )
     .await
+}
+
+fn annotate_jump_hop_auth_error(err: SshError, hop_idx: usize, hop: &JumpHopSpec) -> SshError {
+    let prefix = format!(
+        "jump hop #{hop_idx} ({}@{}:{})",
+        hop.username, hop.host, hop.port
+    );
+    match err {
+        SshError::AuthenticationFailed {
+            username,
+            method,
+            detail,
+        } => SshError::AuthenticationFailed {
+            username,
+            method,
+            detail: format!("{prefix}: {detail}"),
+        },
+        SshError::KeyLoad { path, reason } => SshError::KeyLoad {
+            path,
+            reason: format!("{prefix}: {reason}"),
+        },
+        SshError::KeyPassphraseRequired { path } => SshError::KeyLoad {
+            path,
+            reason: format!("{prefix}: passphrase required"),
+        },
+        other => other,
+    }
 }
 
 struct ParsedHopToken {

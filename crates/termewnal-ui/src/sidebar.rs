@@ -7,7 +7,9 @@ use iced::advanced::overlay;
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
-use iced::widget::{Id, button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{
+    Id, button, column, container, row, scrollable, space, text, text_input, tooltip,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle,
     Shadow, Size, Theme, Vector, mouse,
@@ -17,15 +19,15 @@ use termewnal_core::{
     TunnelDirection,
 };
 
-use crate::app::{Message, SessionId};
+use crate::app::{LaunchDisposition, Message, SessionId};
 use crate::context_menu::{SidebarRightClickCapture, TunnelRightClickCapture};
 use crate::drag_drop::{DragDropState, DragPayload, DragSource, DropTarget, DropTargetZone, DropZoneKind};
 use crate::ui_theme::{
-    ChromePalette, DividerDragState, DividerPress, FONT_BODY, FONT_META, badge_pill,
-    clamp_sidebar_width, draw_interactive_divider, hairline_h, hairline_v, keycap_pill,
-    list_row_button_style, mono_font, settings_nav_pill_style, sidebar_width_for_window,
-    status_dot, styled_input_style, tab_bar_button_style, tabby_scrollable_style, ui_font,
-    ui_font_medium, ui_font_semibold,
+    ChromePalette, DividerDragState, DividerPress, FONT_BODY, FONT_META, PillTone, badge_pill,
+    chrome_tooltip, clamp_sidebar_width, draw_interactive_divider, hairline_h, hairline_v,
+    keycap_pill, list_row_button_style, mono_font, pill_button_style, settings_nav_pill_style,
+    sidebar_width_for_window, status_dot, styled_input_style, tab_bar_button_style,
+    tabby_scrollable_style, ui_font, ui_font_medium, ui_font_semibold,
 };
 use crate::workspace::TabId;
 
@@ -285,6 +287,12 @@ impl SidebarState {
     /// Updates the Left Sidebar profile filter query.
     pub fn set_filter_query(&mut self, query: impl Into<String>) {
         self.filter_query = query.into();
+    }
+
+    /// Clears both the text filter query and any active tag filter.
+    pub fn clear_filters(&mut self) {
+        self.filter_query.clear();
+        self.selected_tag = None;
     }
 
     /// Returns the currently active tag filter, if any.
@@ -830,17 +838,27 @@ fn render_sidebar_full_inner<'a>(
             scope == SidebarFilterScope::All,
         ))
         .on_press(Message::SetSidebarFilterScope(SidebarFilterScope::All)),
-        button(text("+").size(13.0).font(ui_font_semibold()))
-            .padding([2, 8])
-            .style(tab_bar_button_style(chrome, false, false))
-            .on_press(Message::OpenNewProfileModal),
+        chrome_tooltip(
+            button(text("+").size(13.0).font(ui_font_semibold()))
+                .padding([2, 8])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::OpenNewProfileModal),
+            "New profile",
+            tooltip::Position::Bottom,
+            chrome,
+        ),
         space::horizontal(),
-        button(text("+ Group").size(FONT_META).color(chrome.text_muted))
-            .padding([3, 6])
-            .style(tab_bar_button_style(chrome, false, false))
-            .on_press(Message::BeginCreateGroup {
-                assign_profile_id: None,
-            }),
+        chrome_tooltip(
+            button(text("+ Group").size(FONT_META).color(chrome.text_muted))
+                .padding([3, 6])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::BeginCreateGroup {
+                    assign_profile_id: None,
+                }),
+            "Create profile group",
+            tooltip::Position::Bottom,
+            chrome,
+        ),
     ]
     .spacing(4)
     .padding(Padding {
@@ -1156,6 +1174,12 @@ impl Widget<Message, Theme, iced::Renderer> for SidebarDock<'_> {
                     return;
                 }
             }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hovered {
+                    state.hovered = false;
+                    shell.request_redraw();
+                }
+            }
             _ => {}
         }
 
@@ -1430,14 +1454,34 @@ fn render_saved_profiles_section<'a>(
     });
 
     if groups.is_empty() && !dragging_to_group {
-        let msg = if state.filter_scope() == SidebarFilterScope::Active {
-            "No active saved profiles"
+        let has_filter =
+            !state.filter_query().trim().is_empty() || state.selected_tag().is_some();
+        if has_filter {
+            col = col.push(
+                container(
+                    column![
+                        text("No profiles match the current filter")
+                            .size(FONT_META)
+                            .color(chrome.text_muted),
+                        button(text("Clear filter").size(FONT_META))
+                            .padding([4, 10])
+                            .style(pill_button_style(chrome, PillTone::Subtle))
+                            .on_press(Message::SidebarClearFilters),
+                    ]
+                    .spacing(6),
+                )
+                .padding([8, 12]),
+            );
         } else {
-            "No saved profiles — click + or right-click"
-        };
-        col = col.push(
-            container(text(msg).size(FONT_META).color(chrome.text_muted)).padding([8, 12]),
-        );
+            let msg = if state.filter_scope() == SidebarFilterScope::Active {
+                "No active saved profiles"
+            } else {
+                "No saved profiles — click + or right-click"
+            };
+            col = col.push(
+                container(text(msg).size(FONT_META).color(chrome.text_muted)).padding([8, 12]),
+            );
+        }
         return col.into();
     }
 
@@ -1507,15 +1551,7 @@ fn render_saved_profiles_section<'a>(
                     let dot_color = match matching_session {
                         Some(s) if s.connected => chrome.success,
                         Some(s) if s.connecting => chrome.warning,
-                        _ => match &profile.target {
-                            ProfileTarget::Ssh { .. } | ProfileTarget::Docker { .. } => {
-                                chrome.text_muted
-                            }
-                            ProfileTarget::LocalShell { .. } => chrome.success,
-                            ProfileTarget::Serial { .. } | ProfileTarget::Telnet { .. } => {
-                                chrome.warning
-                            }
-                        },
+                        _ => chrome.text_muted,
                     };
 
                     // Single-line compact Tabby better-sidebar row with terminal icon + status dot.
@@ -1559,22 +1595,41 @@ fn render_saved_profiles_section<'a>(
                         launch_btn.into(),
                     );
 
-                    let edit_btn = button(text("⋯").size(FONT_BODY))
-                        .padding([2, 6])
-                        .style(tab_bar_button_style(chrome, false, false))
-                        .on_press(Message::OpenEditProfileModal(profile.id.clone()));
+                    let edit_btn = chrome_tooltip(
+                        button(text("⋯").size(FONT_BODY))
+                            .padding([2, 6])
+                            .style(tab_bar_button_style(chrome, false, false))
+                            .on_press(Message::OpenEditProfileModal(profile.id.clone())),
+                        "Edit profile",
+                        tooltip::Position::Right,
+                        chrome,
+                    );
 
+                    let mut profile_row = row![draggable_launch]
+                        .spacing(2)
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 4.0,
+                            bottom: 0.0,
+                            left: 10.0,
+                        })
+                        .align_y(Alignment::Center);
+                    if state.is_profile_selected(&profile.id) {
+                        profile_row = profile_row.push(chrome_tooltip(
+                            button(text("▶").size(FONT_META))
+                                .padding([2, 6])
+                                .style(tab_bar_button_style(chrome, true, false))
+                                .on_press(Message::LaunchProfile {
+                                    profile_id: profile.id.clone(),
+                                    disposition: LaunchDisposition::NewTab,
+                                }),
+                            "Connect / Launch (or double-click)",
+                            tooltip::Position::Right,
+                            chrome,
+                        ));
+                    }
                     let row_el: Element<'a, Message, Theme, iced::Renderer> =
-                        row![draggable_launch, edit_btn]
-                            .spacing(2)
-                            .padding(Padding {
-                                top: 0.0,
-                                right: 4.0,
-                                bottom: 0.0,
-                                left: 10.0,
-                            })
-                            .align_y(Alignment::Center)
-                            .into();
+                        profile_row.push(edit_btn).into();
                     rows_col = rows_col.push(SidebarRightClickCapture::new(
                         profile.group.clone(),
                         Some(profile.id.clone()),
@@ -1940,14 +1995,15 @@ fn render_tunnels_section(
         .spacing(4)
         .align_y(Alignment::Center);
 
-        if matches!(
-            tunnel.state,
-            TunnelRuntimeState::Active
-                | TunnelRuntimeState::Holding
-                | TunnelRuntimeState::Reconnecting
-                | TunnelRuntimeState::Retrying { .. }
-                | TunnelRuntimeState::Error(_)
-        ) {
+        let show_retry = match &tunnel.state {
+            TunnelRuntimeState::Active => tunnel.standalone,
+            TunnelRuntimeState::Holding
+            | TunnelRuntimeState::Reconnecting
+            | TunnelRuntimeState::Retrying { .. }
+            | TunnelRuntimeState::Error(_) => true,
+            TunnelRuntimeState::Stopped | TunnelRuntimeState::Starting => false,
+        };
+        if show_retry {
             controls_row = controls_row.push(
                 button(text("Retry").size(FONT_META))
                     .padding([2, 6])

@@ -2,8 +2,9 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ProtocolError;
 
@@ -42,6 +43,7 @@ const XON: u8 = 0x11;
 const DLE: u8 = 0x10;
 const XOFF: u8 = 0x13;
 const SEND_CHUNK_SIZE: usize = 4096;
+const SEND_WINDOW_BYTES: usize = 64 * 1024;
 
 /// Header encoding flavor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,7 +297,23 @@ pub fn resolve_safe_download_path(download_dir: &Path, raw_remote_name: &str) ->
             return candidate;
         }
     }
-    download_dir.join(format!("{stem}_{}", std::process::id()))
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut suffix = 0u64;
+    loop {
+        let candidate_name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem}_{pid}_{nanos}_{suffix}.{ext}"),
+            _ => format!("{stem}_{pid}_{nanos}_{suffix}"),
+        };
+        let candidate = download_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +327,11 @@ pub enum ZmodemDirection {
 pub enum ZmodemEvent {
     /// Remote `rz` emitted `ZRINIT`, signaling readiness to receive files from user.
     RemoteReadyToReceive,
+    /// Remote `sz` offered a file transfer (`ZFILE`) awaiting explicit user confirmation.
+    ReceiveOffer {
+        file_name: String,
+        total_bytes: Option<u64>,
+    },
     /// Remote `sz` offered a file transfer (`ZFILE`) and receive began.
     TransferStarted {
         direction: ZmodemDirection,
@@ -742,19 +765,26 @@ struct ActiveReceiveFile {
     expect_crc32: bool,
 }
 
+struct PendingReceiveOffer {
+    file_name: String,
+    total_bytes: Option<u64>,
+}
+
 #[derive(Debug)]
 struct ActiveSendFile {
     file_name: String,
     local_path: PathBuf,
     total_bytes: u64,
     sent_bytes: u64,
-    data: Vec<u8>,
+    file: File,
+    completed_emitted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendPhase {
     AwaitZrinit,
     AwaitZrpos,
+    AwaitEofAck,
     AwaitZfin,
 }
 
@@ -763,6 +793,7 @@ enum EngineMode {
     ReceivingAwaitFileHeader,
     ReceivingAwaitZsinitData,
     ReceivingAwaitZfileData,
+    ReceivingAwaitConfirm(PendingReceiveOffer),
     ReceivingAwaitZdataHeader(ActiveReceiveFile),
     ReceivingData(ActiveReceiveFile),
     Sending {
@@ -779,6 +810,7 @@ pub struct ZmodemEngine {
     reader: ZmodemFrameReader,
     mode: EngineMode,
     pending_oo_bytes: usize,
+    confirm_receive: bool,
 }
 
 impl ZmodemEngine {
@@ -788,7 +820,47 @@ impl ZmodemEngine {
             reader: ZmodemFrameReader::new(),
             mode: EngineMode::Idle,
             pending_oo_bytes: 0,
+            confirm_receive: false,
         }
+    }
+
+    pub fn with_confirm_receive(mut self, enabled: bool) -> Self {
+        self.confirm_receive = enabled;
+        self
+    }
+
+    pub fn set_confirm_receive(&mut self, enabled: bool) {
+        self.confirm_receive = enabled;
+    }
+
+    /// Accepts a pending [`ZmodemEvent::ReceiveOffer`] and sends `ZRPOS(0)` to start transfer.
+    pub fn accept_pending_receive(&mut self) -> Result<ZmodemStep, ProtocolError> {
+        let mut step = ZmodemStep::default();
+        let owned = std::mem::replace(&mut self.mode, EngineMode::ReceivingAwaitFileHeader);
+        if let EngineMode::ReceivingAwaitConfirm(offer) = owned {
+            if let Err(err) = self.begin_receive_file(offer.file_name, offer.total_bytes, &mut step) {
+                step.wire_output
+                    .extend_from_slice(&ZmodemHeader::with_pos(HeaderEncoding::ZHex, ZSKIP, 0).encode());
+                self.mode = EngineMode::ReceivingAwaitFileHeader;
+                return Err(err);
+            }
+        } else {
+            self.mode = owned;
+        }
+        Ok(step)
+    }
+
+    /// Declines a pending [`ZmodemEvent::ReceiveOffer`] by replying `ZSKIP` without writing to disk.
+    pub fn reject_pending_receive(&mut self) -> ZmodemStep {
+        let mut step = ZmodemStep::default();
+        if matches!(self.mode, EngineMode::ReceivingAwaitConfirm(_)) {
+            self.mode = EngineMode::ReceivingAwaitFileHeader;
+            step.wire_output
+                .extend_from_slice(&ZmodemHeader::with_pos(HeaderEncoding::ZHex, ZSKIP, 0).encode());
+            step.events
+                .push(ZmodemEvent::Error("Zmodem receive declined by user".to_string()));
+        }
+        step
     }
 
     pub fn is_active(&self) -> bool {
@@ -971,6 +1043,14 @@ impl ZmodemEngine {
                 _ => {}
             },
             EngineMode::ReceivingAwaitZsinitData | EngineMode::ReceivingAwaitZfileData => {}
+            EngineMode::ReceivingAwaitConfirm(_) => match header.frame_type {
+                ZABORT | ZCAN => {
+                    self.reset_to_idle();
+                    step.events
+                        .push(ZmodemEvent::Error("remote cancelled receive".to_string()));
+                }
+                _ => {}
+            },
             EngineMode::ReceivingAwaitZdataHeader(_) => match header.frame_type {
                 ZDATA => {
                     let crc32 = header.encoding == HeaderEncoding::ZBin32;
@@ -1030,28 +1110,19 @@ impl ZmodemEngine {
             }
             EngineMode::ReceivingAwaitZfileData => {
                 let (file_name, total_bytes) = parse_zfile_info(&payload)?;
-                fs::create_dir_all(&self.download_dir)?;
-                let local_path = resolve_safe_download_path(&self.download_dir, &file_name);
-                let file = File::create(&local_path)?;
-                let writer = BufWriter::new(file);
-
                 self.reader.exit_subpacket_mode();
-                step.events.push(ZmodemEvent::TransferStarted {
-                    direction: ZmodemDirection::Receive,
-                    file_name: file_name.clone(),
-                    total_bytes,
-                });
-                step.wire_output.extend_from_slice(
-                    &ZmodemHeader::with_pos(HeaderEncoding::ZHex, ZRPOS, 0).encode(),
-                );
-                self.mode = EngineMode::ReceivingAwaitZdataHeader(ActiveReceiveFile {
-                    file_name,
-                    local_path,
-                    total_bytes,
-                    received_bytes: 0,
-                    writer,
-                    expect_crc32: false,
-                });
+                if self.confirm_receive {
+                    step.events.push(ZmodemEvent::ReceiveOffer {
+                        file_name: file_name.clone(),
+                        total_bytes,
+                    });
+                    self.mode = EngineMode::ReceivingAwaitConfirm(PendingReceiveOffer {
+                        file_name,
+                        total_bytes,
+                    });
+                } else {
+                    self.begin_receive_file(file_name, total_bytes, step)?;
+                }
             }
             EngineMode::ReceivingData(mut recv) => {
                 recv.writer.write_all(&payload)?;
@@ -1088,6 +1159,121 @@ impl ZmodemEngine {
         Ok(())
     }
 
+    fn begin_receive_file(
+        &mut self,
+        file_name: String,
+        total_bytes: Option<u64>,
+        step: &mut ZmodemStep,
+    ) -> Result<(), ProtocolError> {
+        fs::create_dir_all(&self.download_dir)?;
+        let local_path = resolve_safe_download_path(&self.download_dir, &file_name);
+        let file = File::create(&local_path)?;
+        let writer = BufWriter::new(file);
+
+        step.events.push(ZmodemEvent::TransferStarted {
+            direction: ZmodemDirection::Receive,
+            file_name: file_name.clone(),
+            total_bytes,
+        });
+        step.wire_output.extend_from_slice(
+            &ZmodemHeader::with_pos(HeaderEncoding::ZHex, ZRPOS, 0).encode(),
+        );
+        self.mode = EngineMode::ReceivingAwaitZdataHeader(ActiveReceiveFile {
+            file_name,
+            local_path,
+            total_bytes,
+            received_bytes: 0,
+            writer,
+            expect_crc32: false,
+        });
+        Ok(())
+    }
+
+    fn send_next_window(
+        active: &mut ActiveSendFile,
+        crc32: bool,
+        offset: u64,
+        step: &mut ZmodemStep,
+    ) -> Result<bool, ProtocolError> {
+        let enc = if crc32 {
+            HeaderEncoding::ZBin32
+        } else {
+            HeaderEncoding::ZBin
+        };
+        let start = offset.min(active.total_bytes);
+        active.file.seek(SeekFrom::Start(start))?;
+        active.sent_bytes = start;
+        step.wire_output
+            .extend_from_slice(&ZmodemHeader::with_pos(enc, ZDATA, start as u32).encode());
+
+        let remaining = active.total_bytes.saturating_sub(start);
+        if remaining == 0 {
+            step.wire_output
+                .extend_from_slice(&encode_subpacket(&[], ZCRCE, crc32));
+            step.wire_output.extend_from_slice(
+                &ZmodemHeader::with_pos(enc, ZEOF, active.total_bytes as u32).encode(),
+            );
+            if !active.completed_emitted {
+                active.completed_emitted = true;
+                step.events.push(ZmodemEvent::TransferCompleted {
+                    direction: ZmodemDirection::Send,
+                    file_name: active.file_name.clone(),
+                    local_path: active.local_path.clone(),
+                    bytes: active.total_bytes,
+                });
+            }
+            return Ok(true);
+        }
+
+        let to_send_now = remaining.min(SEND_WINDOW_BYTES as u64);
+        let more_windows = remaining > to_send_now;
+        let mut window_left = to_send_now as usize;
+        let mut buf = [0u8; SEND_CHUNK_SIZE];
+        while window_left > 0 {
+            let chunk_limit = window_left.min(SEND_CHUNK_SIZE);
+            let n = active.file.read(&mut buf[..chunk_limit])?;
+            if n == 0 {
+                break;
+            }
+            window_left -= n;
+            let reached_window_end = window_left == 0;
+            let marker = if !reached_window_end {
+                ZCRCG
+            } else if more_windows {
+                ZCRCW
+            } else {
+                ZCRCE
+            };
+            step.wire_output
+                .extend_from_slice(&encode_subpacket(&buf[..n], marker, crc32));
+            active.sent_bytes += n as u64;
+            step.events.push(ZmodemEvent::TransferProgress {
+                direction: ZmodemDirection::Send,
+                file_name: active.file_name.clone(),
+                transferred_bytes: active.sent_bytes,
+                total_bytes: Some(active.total_bytes),
+            });
+        }
+
+        if !more_windows || active.sent_bytes >= active.total_bytes {
+            step.wire_output.extend_from_slice(
+                &ZmodemHeader::with_pos(enc, ZEOF, active.total_bytes as u32).encode(),
+            );
+            if !active.completed_emitted {
+                active.completed_emitted = true;
+                step.events.push(ZmodemEvent::TransferCompleted {
+                    direction: ZmodemDirection::Send,
+                    file_name: active.file_name.clone(),
+                    local_path: active.local_path.clone(),
+                    bytes: active.total_bytes,
+                });
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn handle_send_header(
         &mut self,
         header: ZmodemHeader,
@@ -1117,14 +1303,20 @@ impl ZmodemEngine {
                 if header.frame_type == ZRINIT {
                     *use_crc32 = (header.data[3] & CANFC32) != 0;
                     if let Some(next_path) = queue.pop_front() {
-                        let mut bytes = Vec::new();
-                        File::open(&next_path)?.read_to_end(&mut bytes)?;
+                        let file = File::open(&next_path)?;
+                        let total_bytes = file.metadata()?.len();
+                        if total_bytes > u32::MAX as u64 {
+                            return Err(ProtocolError::InvalidInput(format!(
+                                "Zmodem supports files up to 4 GiB ({} is {} bytes)",
+                                next_path.display(),
+                                total_bytes
+                            )));
+                        }
                         let file_name = next_path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("upload.bin")
                             .to_string();
-                        let total_bytes = bytes.len() as u64;
 
                         step.events.push(ZmodemEvent::TransferStarted {
                             direction: ZmodemDirection::Send,
@@ -1151,7 +1343,8 @@ impl ZmodemEngine {
                             local_path: next_path,
                             total_bytes,
                             sent_bytes: 0,
-                            data: bytes,
+                            file,
+                            completed_emitted: false,
                         });
                         *phase = SendPhase::AwaitZrpos;
                     } else {
@@ -1175,56 +1368,38 @@ impl ZmodemEngine {
                     return self.handle_send_header(fake_zrinit, step);
                 }
                 if header.frame_type == ZRPOS || header.frame_type == ZACK {
-                    let offset = header.pos() as usize;
+                    let offset = u64::from(header.pos());
                     let crc32 = *use_crc32;
-                    let enc = if crc32 {
-                        HeaderEncoding::ZBin32
+                    if let Some(active) = current.as_mut()
+                        && Self::send_next_window(active, crc32, offset, step)?
+                    {
+                        *phase = SendPhase::AwaitEofAck;
+                    }
+                }
+            }
+            SendPhase::AwaitEofAck => {
+                if header.frame_type == ZRINIT || header.frame_type == ZACK {
+                    *current = None;
+                    *phase = SendPhase::AwaitZrinit;
+                    let next_zrinit = if header.frame_type == ZRINIT {
+                        header
                     } else {
-                        HeaderEncoding::ZBin
-                    };
-                    if let Some(active) = current.as_mut() {
-                        let start = offset.min(active.data.len());
-                        active.sent_bytes = start as u64;
-                        step.wire_output.extend_from_slice(
-                            &ZmodemHeader::with_pos(enc, ZDATA, start as u32).encode(),
-                        );
-
-                        let remaining = &active.data[start..];
-                        if remaining.is_empty() {
-                            step.wire_output.extend_from_slice(&encode_subpacket(
-                                &[],
-                                ZCRCE,
-                                crc32,
-                            ));
-                        } else {
-                            let chunks: Vec<&[u8]> = remaining.chunks(SEND_CHUNK_SIZE).collect();
-                            let last_idx = chunks.len() - 1;
-                            for (idx, chunk) in chunks.into_iter().enumerate() {
-                                let marker = if idx == last_idx { ZCRCE } else { ZCRCG };
-                                step.wire_output.extend_from_slice(&encode_subpacket(
-                                    chunk, marker, crc32,
-                                ));
-                                active.sent_bytes += chunk.len() as u64;
-                                step.events.push(ZmodemEvent::TransferProgress {
-                                    direction: ZmodemDirection::Send,
-                                    file_name: active.file_name.clone(),
-                                    transferred_bytes: active.sent_bytes,
-                                    total_bytes: Some(active.total_bytes),
-                                });
-                            }
+                        ZmodemHeader {
+                            encoding: HeaderEncoding::ZHex,
+                            frame_type: ZRINIT,
+                            data: [0, 0, 0, if *use_crc32 { CANFC32 } else { 0 }],
                         }
-
-                        step.wire_output.extend_from_slice(
-                            &ZmodemHeader::with_pos(enc, ZEOF, active.total_bytes as u32).encode(),
-                        );
-                        step.events.push(ZmodemEvent::TransferCompleted {
-                            direction: ZmodemDirection::Send,
-                            file_name: active.file_name.clone(),
-                            local_path: active.local_path.clone(),
-                            bytes: active.total_bytes,
-                        });
-                        *current = None;
-                        *phase = SendPhase::AwaitZrinit;
+                    };
+                    return self.handle_send_header(next_zrinit, step);
+                }
+                if header.frame_type == ZRPOS {
+                    let offset = u64::from(header.pos());
+                    let crc32 = *use_crc32;
+                    if let Some(active) = current.as_mut() {
+                        active.completed_emitted = false;
+                        if !Self::send_next_window(active, crc32, offset, step)? {
+                            *phase = SendPhase::AwaitZrpos;
+                        }
                     }
                 }
             }

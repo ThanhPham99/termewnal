@@ -549,14 +549,23 @@ impl TunnelManager {
 
     /// Stops a `Tunnel` if running and removes its entry from the manager snapshot registry.
     pub fn remove_tunnel(&self, tunnel_id: &str) -> bool {
+        let (found, barrier) = self.remove_tunnel_with_barrier(tunnel_id);
+        drop(barrier);
+        found
+    }
+
+    /// Stops and removes a `Tunnel` and returns a future that resolves once socket/forward teardown finishes.
+    pub fn remove_tunnel_with_barrier(
+        &self,
+        tunnel_id: &str,
+    ) -> (bool, Pin<Box<dyn Future<Output = ()> + Send>>) {
         let mut guard = self.inner.registry.lock().expect("tunnel registry poisoned");
         let Some(mut entry) = guard.remove(tunnel_id) else {
-            return false;
+            return (false, Box::pin(std::future::ready(())));
         };
         let receivers = stop_managed_entry(&mut entry);
         self.inner.publish(&guard);
-        drop(receivers);
-        true
+        (true, Box::pin(await_done_receivers(receivers)))
     }
 
     /// Stops and removes all `Session`-bound (non-`Standalone`) `Tunnel`s attached to `session_id`.
@@ -2188,10 +2197,7 @@ impl StandaloneTransportDriver {
                 res = &mut fut => {
                     return match res {
                         Ok(tr) => StandaloneConnectOutcome::Connected(tr),
-                        Err(err @ (SshError::HostKeyMismatch { .. } | SshError::HostKeyRejected { .. } | SshError::InteractiveCancelled)) => {
-                            StandaloneConnectOutcome::Fatal(err.to_string())
-                        }
-                        Err(err @ (SshError::AuthenticationFailed { .. } | SshError::KeyPassphraseRequired { .. } | SshError::KeyLoad { .. })) if !self.has_connected_once => {
+                        Err(err) if !err.is_connection_error() => {
                             StandaloneConnectOutcome::Fatal(err.to_string())
                         }
                         Err(err) => StandaloneConnectOutcome::Retryable(err.to_string()),

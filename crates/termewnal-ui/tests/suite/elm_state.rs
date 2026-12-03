@@ -16,7 +16,7 @@ use termewnal_ui::command_palette::PaletteAction;
 use termewnal_ui::status_bar::StatusBarAction;
 use termewnal_ui::{
     AppState, CycleDirection, FocusDirection, Message, SplitAxis, SplitNode, TabId,
-    key_event_to_bytes, shortcut_for_key_event,
+    key_event_to_bytes, key_event_to_bytes_with_options, shortcut_for_key_event,
 };
 
 #[test]
@@ -725,3 +725,58 @@ fn workspace_shortcuts_map_cleanly_without_hijacking_terminal_keys() {
         Some(Message::ToggleSftpDrawer)
     ));
 }
+
+#[test]
+fn key_event_to_bytes_respects_alt_is_meta_option() {
+    assert_eq!(
+        key_event_to_bytes_with_options(
+            &Key::Character("x".into()),
+            &Key::Character("x".into()),
+            Modifiers::ALT,
+            Some("x"),
+            true,
+        ),
+        b"\x1bx"
+    );
+    assert_eq!(
+        key_event_to_bytes_with_options(
+            &Key::Character("x".into()),
+            &Key::Character("x".into()),
+            Modifiers::ALT,
+            Some("x"),
+            false,
+        ),
+        b"x"
+    );
+    assert_eq!(
+        key_event_to_bytes_with_options(
+            &Key::Character("c".into()),
+            &Key::Character("c".into()),
+            Modifiers::CTRL | Modifiers::ALT,
+            None,
+            false,
+        ),
+        vec![0x03]
+    );
+    assert_eq!(
+        key_event_to_bytes_with_options(
+            &Key::Named(Named::Backspace),
+            &Key::Named(Named::Backspace),
+            Modifiers::ALT,
+            None,
+            false,
+        ),
+        b"\x7f"
+    );
+    assert_eq!(
+        key_event_to_bytes_with_options(
+            &Key::Named(Named::Space),
+            &Key::Named(Named::Space),
+            Modifiers::ALT,
+            None,
+            false,
+        ),
+        b" "
+    );
+}
+

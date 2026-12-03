@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use iced::widget::{button, column, container, opaque, row, stack, text};
-use iced::{Alignment, Background, Color, Element, Length, Theme, window};
+use iced::widget::{button, column, container, row, stack, text};
+use iced::{Alignment, Element, Theme, window};
 use termewnal_core::ThemePalette;
 
 use crate::ui_theme::{
-    ChromePalette, PillTone, hairline_h, modal_card_style, pill_button_style, status_dot,
+    ChromePalette, PillTone, hairline_h, modal_card_style, modal_overlay, pill_button_style,
+    status_dot,
 };
 
 /// Snapshot of active background operations that would be terminated on process exit.
@@ -194,7 +195,7 @@ pub fn wrap_with_close_guard_modal<'a, Msg: Clone + 'a>(
                 button(text("Cancel").size(12))
                     .padding([6, 12])
                     .style(pill_button_style(chrome, PillTone::Subtle))
-                    .on_press(on_cancel),
+                    .on_press(on_cancel.clone()),
                 button(text("Keep Running in Background").size(12))
                     .padding([6, 12])
                     .style(pill_button_style(chrome, PillTone::Primary))
@@ -214,18 +215,5 @@ pub fn wrap_with_close_guard_modal<'a, Msg: Clone + 'a>(
     .max_width(520)
     .style(move |_theme: &Theme| modal_card_style(chrome, true));
 
-    let backdrop = opaque(
-        container(dialog_card)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(16)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.46))),
-                ..Default::default()
-            }),
-    );
-
-    stack![base, backdrop].into()
+    stack![base, modal_overlay(dialog_card.into(), Some(on_cancel), 16.0)].into()
 }

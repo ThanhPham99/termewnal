@@ -22,6 +22,13 @@ pub struct GridCoord {
     pub col: usize,
 }
 
+/// Options controlling terminal scrollback search matching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+}
+
 /// Inclusive terminal grid match returned by [`crate::PtySession::search_scrollback`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridSearchMatch {
@@ -420,7 +427,8 @@ where
         .join(" ")
 }
 
-/// Collects all non-overlapping matches for `query` across scrollback history and visible screen.
+/// Collects all non-overlapping matches for `query` across scrollback history and visible screen
+/// using smart-case matching (case-insensitive when all-lowercase, case-sensitive otherwise).
 pub(crate) fn search_term_matches<T>(term: &Term<T>, query: &str) -> Vec<GridSearchMatch> {
     if query.is_empty() {
         return Vec::new();
@@ -434,12 +442,50 @@ pub(crate) fn search_term_matches<T>(term: &Term<T>, query: &str) -> Vec<GridSea
         },
     };
 
+    collect_regex_matches(term, &mut regex)
+}
+
+/// Collects all non-overlapping matches for `query` using explicit [`SearchOptions`].
+pub(crate) fn search_term_matches_with_options<T>(
+    term: &Term<T>,
+    query: &str,
+    opts: SearchOptions,
+) -> Result<Vec<GridSearchMatch>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if opts.use_regex {
+        RegexBuilder::new(query)
+            .case_insensitive(!opts.case_sensitive)
+            .build()
+            .map_err(|err| format!("Invalid regex: {err}"))?;
+    }
+
+    let base_pattern = if opts.use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let effective_pattern = if opts.case_sensitive {
+        format!("(?-i){base_pattern}")
+    } else {
+        format!("(?i){base_pattern}")
+    };
+
+    let mut regex =
+        RegexSearch::new(&effective_pattern).map_err(|err| format!("Invalid regex: {err:?}"))?;
+
+    Ok(collect_regex_matches(term, &mut regex))
+}
+
+fn collect_regex_matches<T>(term: &Term<T>, regex: &mut RegexSearch) -> Vec<GridSearchMatch> {
     let grid_end = Point::new(term.bottommost_line(), term.last_column());
     let mut cursor = Point::new(term.topmost_line(), Column(0));
     let mut matches = Vec::new();
 
     while cursor <= grid_end {
-        let Some(found) = term.regex_search_right(&mut regex, cursor, grid_end) else {
+        let Some(found) = term.regex_search_right(regex, cursor, grid_end) else {
             break;
         };
         let start = *found.start();

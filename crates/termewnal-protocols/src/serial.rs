@@ -791,6 +791,7 @@ impl SerialSession {
     }
 
     pub fn disconnect(&self) {
+        self.buffer.set_write_sink(None);
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(SerialCmd::Disconnect);
     }
@@ -815,7 +816,6 @@ impl Drop for SerialActor {
     fn drop(&mut self) {
         self.shutdown_flag.store(true, Ordering::Relaxed);
         self.teardown_stream();
-        self.buffer.set_write_sink(None);
     }
 }
 
@@ -930,7 +930,7 @@ impl SerialActor {
                     cmd = self.cmd_rx.recv() => {
                         match cmd {
                             Some(SerialCmd::UserInput(bytes)) => {
-                                if let Err(reason) = self.handle_user_input(&bytes) {
+                                if let Err(reason) = self.handle_user_input(&bytes).await {
                                     self.teardown_stream();
                                     self.buffer.feed_bytes(
                                         format!("\r\n--- Serial write failed ({reason}) ---\r\n").as_bytes(),
@@ -958,7 +958,7 @@ impl SerialActor {
                                 }
                             }
                             Some(SerialCmd::RawWire(bytes)) => {
-                                if let Err(reason) = self.write_to_stream(&bytes) {
+                                if let Err(reason) = self.write_to_stream(bytes).await {
                                     self.teardown_stream();
                                     if self.current_modes().auto_reconnect {
                                         attempt = 1;
@@ -971,8 +971,15 @@ impl SerialActor {
                                             break 'lifecycle;
                                         }
                                         continue 'lifecycle;
+                                    } else {
+                                        let _ = self.status_tx.send(ProtocolStatus::Disconnected);
+                                        if !self.wait_when_disconnected().await {
+                                            break 'lifecycle;
+                                        }
+                                        attempt = 0;
+                                        last_error = None;
+                                        continue 'lifecycle;
                                     }
-                                    let _ = self.status_tx.send(ProtocolStatus::Disconnected);
                                 }
                             }
                             Some(SerialCmd::AutoReconnectDisabled | SerialCmd::AutoReconnectEnabled) => {}
@@ -992,7 +999,6 @@ impl SerialActor {
         }
 
         self.teardown_stream();
-        self.buffer.set_write_sink(None);
         let _ = self.status_tx.send(ProtocolStatus::Disconnected);
     }
 
@@ -1088,19 +1094,20 @@ impl SerialActor {
         }
     }
 
-    fn handle_user_input(&mut self, bytes: &[u8]) -> Result<(), String> {
+    async fn handle_user_input(&mut self, bytes: &[u8]) -> Result<(), String> {
         let modes = self.current_modes();
         match modes.input {
             SerialInputMode::Text => {
                 let converted = convert_outgoing_newlines(bytes, modes.newline);
-                self.write_to_stream(&converted)
+                self.write_to_stream(converted).await
             }
             SerialInputMode::Readline => {
-                let step = self
-                    .readline
-                    .lock()
-                    .expect("serial readline mutex")
-                    .feed_input(bytes);
+                let step = {
+                    self.readline
+                        .lock()
+                        .expect("serial readline mutex")
+                        .feed_input(bytes)
+                };
                 if !step.local_echo.is_empty() {
                     self.buffer.feed_bytes(&step.local_echo);
                 }
@@ -1108,23 +1115,24 @@ impl SerialActor {
                     let mut payload = line.into_bytes();
                     payload.push(b'\n');
                     let converted = convert_outgoing_newlines(&payload, modes.newline);
-                    self.write_to_stream(&converted)?;
+                    self.write_to_stream(converted).await?;
                 }
                 Ok(())
             }
             SerialInputMode::HexBytes => {
-                let step = self
-                    .readline
-                    .lock()
-                    .expect("serial readline mutex")
-                    .feed_input(bytes);
+                let step = {
+                    self.readline
+                        .lock()
+                        .expect("serial readline mutex")
+                        .feed_input(bytes)
+                };
                 if !step.local_echo.is_empty() {
                     self.buffer.feed_bytes(&step.local_echo);
                 }
                 for line in step.submitted_lines {
                     match parse_hex_input(&line) {
                         Ok(parsed) if !parsed.is_empty() => {
-                            self.write_to_stream(&parsed)?;
+                            self.write_to_stream(parsed).await?;
                         }
                         Ok(_) => {}
                         Err(err) => {
@@ -1138,13 +1146,17 @@ impl SerialActor {
         }
     }
 
-    fn write_to_stream(&self, bytes: &[u8]) -> Result<(), String> {
-        let Some(stream) = &self.active_stream else {
+    async fn write_to_stream(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let Some(stream) = self.active_stream.as_ref().map(Arc::clone) else {
             return Err("serial port not connected".to_string());
         };
-        stream.write_all_bytes(bytes).map_err(|e| e.to_string())?;
-        stream.flush_bytes().map_err(|e| e.to_string())?;
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            stream.write_all_bytes(&bytes).map_err(|e| e.to_string())?;
+            stream.flush_bytes().map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|err| format!("serial write join failed: {err}"))?
     }
 
     /// Waits for `reconnect_delay` while remaining responsive to commands. Returns `false` to exit.

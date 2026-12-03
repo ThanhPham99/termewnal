@@ -752,6 +752,7 @@ fn probe_reconnect_all_palette_and_status_bar_handle_degraded_reconnecting_and_m
         port: 22,
         key_type: String::new(),
         fingerprint_sha256: String::new(),
+        existing_other_algorithms: Vec::new(),
     };
 
     // Trigger Probe / Reconnect All via StatusBarAction::ProbeAll.

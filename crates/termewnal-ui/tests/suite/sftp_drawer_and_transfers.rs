@@ -2210,12 +2210,17 @@ async fn sftp_plus_open_with_stages_temp_launches_app_watches_single_file_and_la
         b"auto synced v3"
     );
 
-    // Stopping watch clears the watch bar cleanly.
+    // Stopping watch clears the watch bar cleanly and cleans up staging dir.
     let _ = state.update(Message::SftpOpenWithStopWatch {
         session_id: sid,
         watch_id,
     });
     assert!(state.sftp_drawer().plus.watched_files.is_empty());
+    assert!(!staged_file.exists(), "staging file must be cleaned up on StopWatch");
+    assert!(
+        !staged_file.parent().unwrap().exists(),
+        "staging directory must be cleaned up on StopWatch"
+    );
 
     // 2. Folder -> recursive download into temp dir, then launch app with folder without adding watch.
     launches.lock().unwrap().clear();
@@ -3211,3 +3216,680 @@ fn sftp_modal_and_focus_stay_scoped_per_window_and_session() {
     drop(state.view(win_a));
     drop(state.view(win_b));
 }
+
+#[tokio::test]
+async fn sftp_hardening_shortcut_isolation_confirm_delete_and_dirty_close_guard() {
+    use iced::widget::text_editor;
+    use termewnal_ssh::RemoteDirEntry;
+    use termewnal_ui::sftp_plus::{SftpContextActionKind, SftpModalState};
+
+    let temp = TempDir::new().unwrap();
+    let remote_root = temp.path().join("remote_hardening");
+    fs::create_dir_all(&remote_root).unwrap();
+    fs::write(remote_root.join("keep.txt"), "keep-me").unwrap();
+
+    let (addr, host_pubkey, _shutdown) = spawn_ui_sftp_server(
+        remote_root.clone(),
+        UiTestAuth::Kbi {
+            user: "secops".to_string(),
+            otp: "424242".to_string(),
+        },
+    )
+    .await;
+
+    let paths = ConfigPaths::from_root(temp.path());
+    super::common::seed_fast_test_shell(&paths);
+    let vault = Arc::new(VaultSession::new(
+        VaultConfig {
+            backend: VaultBackend::Keyring,
+            auto_lock_minutes: 30,
+        },
+        Arc::new(InMemorySecretStore::new()),
+        EncryptedVault::open(paths.vault_file()),
+    ));
+    let mut state = AppState::boot_with_paths_and_vault(paths.clone(), Arc::clone(&vault)).unwrap();
+    let win = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(win));
+
+    let known_hosts = temp.path().join("known_hosts");
+    record_known_host_path("127.0.0.1", addr.port(), &host_pubkey, &known_hosts).unwrap();
+
+    let spec = SshTargetSpec::quick_connect(
+        "HardenBox",
+        SshConnectConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            username: "secops".to_string(),
+            auth: SshAuthMethod::KeyboardInteractive,
+            known_hosts_path: Some(known_hosts.clone()),
+            nodelay: true,
+            term_name: "xterm-256color".to_string(),
+            cols: 80,
+            rows: 24,
+            scrollback_lines: 10_000,
+            ..SshConnectConfig::default()
+        },
+    )
+    .with_agent_connector(Arc::new(OsAgentConnector::default()));
+
+    let _ = state.update(Message::QuickConnectSsh(spec.clone()));
+    let sid = state.active_session_id().expect("ssh sid");
+    let gen_id = state.ssh_session(sid).unwrap().ssh_generation();
+    let buffer = Arc::clone(state.ssh_session(sid).unwrap().buffer());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    tokio::spawn(drive_ssh_connect(
+        sid,
+        gen_id,
+        spec.clone(),
+        buffer,
+        Arc::clone(&vault),
+        ev_tx,
+    ));
+
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .expect("SSH connect timeout")
+            .expect("event channel open");
+        let is_connected = matches!(ev, SshUiEvent::Connected { .. });
+        let is_auth_prompt = matches!(ev, SshUiEvent::AuthPrompt { .. });
+        let _ = state.update(Message::SshEvent {
+            session_id: sid,
+            event: ev,
+        });
+        if is_auth_prompt {
+            let _ = state.update(Message::SshAuthInputChanged {
+                session_id: sid,
+                index: 0,
+                value: "424242".to_string(),
+            });
+            let _ = state.update(Message::SubmitSshAuthPrompt(sid));
+        }
+        if is_connected {
+            break;
+        }
+    }
+
+    let endpoint = termewnal_ssh::SftpEndpoint::new(
+        termewnal_ssh::ProfileTransportKey::from_connect_config(
+            None,
+            &state.ssh_session(sid).unwrap().spec().connect_config,
+        ),
+        state.ssh_session(sid).unwrap().spec().connect_config.clone(),
+    )
+    .with_vault(Arc::clone(&vault) as Arc<dyn termewnal_core::vault::SecretStore>)
+    .with_primary_transport(Arc::clone(
+        state
+            .ssh_session(sid)
+            .unwrap()
+            .ssh_session()
+            .unwrap()
+            .primary_transport(),
+    ));
+
+    let list_gen = state.sftp_drawer().list_generation();
+    let _ = state.update(Message::SftpBrowseResult {
+        session_id: sid,
+        generation: list_gen,
+        result: Ok(termewnal_ssh::RemoteListing {
+            resolved_path: "/".to_string(),
+            entries: vec![RemoteDirEntry {
+                name: "keep.txt".to_string(),
+                path: "/keep.txt".to_string(),
+                kind: RemoteEntryKind::File,
+                size: 7,
+                permissions: Some(0o644),
+                modified_epoch_secs: None,
+                uid: None,
+                gid: None,
+            }],
+            transport_mode: SftpTransportMode::IsolatedTransferTransport,
+            notice: None,
+        }),
+    });
+
+    // 1. Focus SFTP filter text input -> SftpShortcut(Delete) must NOT trigger ConfirmDelete or delete!
+    let _ = state.update(Message::SftpSessionToggleFilter(sid));
+    let _ = state.update(Message::SftpSessionFilterChanged(sid, "keep".to_string()));
+    let _ = state.update(Message::SftpShortcut(SftpContextActionKind::SelectAll));
+    let _ = state.update(Message::SftpShortcut(SftpContextActionKind::Delete));
+    assert!(
+        !state.sftp_drawer().plus.modal.is_open(),
+        "shortcuts must be suppressed while filter/path input is focused"
+    );
+
+    // 2. Clear text-input focus via RowClicked -> Delete opens ConfirmDelete modal first!
+    let _ = state.update(Message::SftpSessionRowClicked {
+        session_id: sid,
+        path: "/keep.txt".to_string(),
+        ctrl_held: false,
+    });
+    let _ = state.update(Message::SftpShortcut(SftpContextActionKind::Delete));
+    assert!(matches!(
+        state.sftp_drawer().plus.modal,
+        SftpModalState::ConfirmDelete { .. }
+    ));
+    assert!(remote_root.join("keep.txt").exists());
+
+    // Confirming deletion via SftpConfirmDelete clears modal and removes remote file via SFTP.
+    let _ = state.update(Message::SftpConfirmDelete(sid));
+    assert!(matches!(state.sftp_drawer().plus.modal, SftpModalState::None));
+    state.sftp_manager().remove_file(&endpoint, "/keep.txt").await.unwrap();
+    assert!(!remote_root.join("keep.txt").exists());
+
+    // 3. Dirty Remote Editor blocks CloseTab and surfaces UnsavedConfirmAction::CloseModal.
+    let _ = state.update(Message::SftpSessionToggleFilter(sid));
+    fs::write(remote_root.join("notes.txt"), "v1").unwrap();
+    let list_gen2 = state.sftp_drawer().list_generation();
+    let _ = state.update(Message::SftpBrowseResult {
+        session_id: sid,
+        generation: list_gen2,
+        result: Ok(termewnal_ssh::RemoteListing {
+            resolved_path: "/".to_string(),
+            entries: vec![RemoteDirEntry {
+                name: "notes.txt".to_string(),
+                path: "/notes.txt".to_string(),
+                kind: RemoteEntryKind::File,
+                size: 2,
+                permissions: Some(0o644),
+                modified_epoch_secs: None,
+                uid: None,
+                gid: None,
+            }],
+            transport_mode: SftpTransportMode::IsolatedTransferTransport,
+            notice: None,
+        }),
+    });
+    let _ = state.update(Message::SftpSessionRowClicked {
+        session_id: sid,
+        path: "/notes.txt".to_string(),
+        ctrl_held: false,
+    });
+    let _ = state.update(Message::SftpContextAction(SftpContextActionKind::Edit));
+    let _ = state.update(Message::SftpRemoteFileReadResult {
+        session_id: sid,
+        request_path: "/notes.txt".to_string(),
+        editable: true,
+        result: Ok("v1".to_string()),
+    });
+    let _ = state.update(Message::SftpModalEditorEvent(
+        termewnal_ui::RemoteEditorEvent::Action(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        )),
+    ));
+    assert!(matches!(
+        state.sftp_drawer().plus.modal,
+        SftpModalState::FileViewer {
+            editable: true,
+            dirty: true,
+            ..
+        }
+    ));
+    let tab_id = state.workspace().active_tab().unwrap().id;
+    let _ = state.update(Message::CloseTab(tab_id));
+    assert!(state.workspace().tabs().iter().any(|t| t.id == tab_id));
+    assert!(matches!(
+        &state.sftp_drawer().plus.modal,
+        SftpModalState::FileViewer {
+            dirty: true,
+            content,
+            ..
+        } if content.pending_confirm == Some(termewnal_ui::UnsavedConfirmAction::CloseModal)
+    ));
+}
+
+#[test]
+fn sftp_breadcrumbs_and_visible_entries_cache() {
+    assert_eq!(
+        termewnal_ui::remote_path_breadcrumbs("/"),
+        vec![("/".to_string(), "/".to_string())]
+    );
+    assert_eq!(
+        termewnal_ui::remote_path_breadcrumbs("/home/alice/app/"),
+        vec![
+            ("/".to_string(), "/".to_string()),
+            ("home".to_string(), "/home".to_string()),
+            ("alice".to_string(), "/home/alice".to_string()),
+            ("app".to_string(), "/home/alice/app".to_string()),
+        ]
+    );
+    assert_eq!(
+        termewnal_ui::remote_path_breadcrumbs("."),
+        vec![(".".to_string(), ".".to_string())]
+    );
+
+    let (_dir, mut state) = boot_test_state();
+    let sid = state.active_session_id().unwrap();
+    let mut drawer = termewnal_ui::SftpDrawerState::default();
+    let list_gen = drawer.begin_listing(sid, "/srv");
+    let _ = drawer.apply_browse_result_tracked(
+        sid,
+        list_gen,
+        Ok(termewnal_ssh::RemoteListing {
+            resolved_path: "/srv".to_string(),
+            entries: vec![
+                termewnal_ssh::RemoteDirEntry {
+                    name: "b.txt".to_string(),
+                    path: "/srv/b.txt".to_string(),
+                    kind: RemoteEntryKind::File,
+                    size: 10,
+                    permissions: Some(0o644),
+                    modified_epoch_secs: None,
+                    uid: None,
+                    gid: None,
+                },
+                termewnal_ssh::RemoteDirEntry {
+                    name: "a_dir".to_string(),
+                    path: "/srv/a_dir".to_string(),
+                    kind: RemoteEntryKind::Dir,
+                    size: 0,
+                    permissions: Some(0o755),
+                    modified_epoch_secs: None,
+                    uid: None,
+                    gid: None,
+                },
+            ],
+            transport_mode: SftpTransportMode::IsolatedTransferTransport,
+            notice: None,
+        }),
+    );
+
+    let first = termewnal_ui::visible_remote_entries_cached(&drawer);
+    let second = termewnal_ui::visible_remote_entries_cached(&drawer);
+    assert!(Arc::ptr_eq(&first, &second), "expected cached Arc reuse");
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].name, "a_dir");
+
+    drawer.plus.remote.filter_query = "b.txt".to_string();
+    let filtered = termewnal_ui::visible_remote_entries_cached(&drawer);
+    assert!(!Arc::ptr_eq(&first, &filtered));
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].name, "b.txt");
+    let _ = &mut state;
+}
+
+#[tokio::test]
+async fn wave3_remote_editor_sftp_plus_transfers_and_open_with_ux() {
+    use termewnal_core::{EditorIndentMode, SftpState, ThemePalette};
+    use termewnal_ssh::RemoteDirEntry;
+    use termewnal_ui::app::WindowNavKey;
+    use termewnal_ui::sftp_drawer::format_transfer_eta;
+    use termewnal_ui::sftp_plus::{
+        SftpContextActionKind, SftpModalState, render_sftp_panel, render_sftp_panel_with_drop_hover,
+    };
+    use termewnal_ui::{InstalledApp, RemoteEditorState};
+
+    // 1. RemoteEditorState::load_remote_text resets horizontal scroll width when switching to shorter content.
+    let mut editor = RemoteEditorState::new(false, false, EditorIndentMode::Spaces4);
+    editor.load_remote_text(&"x".repeat(400));
+    editor.set_scroll_x(10_000.0);
+    assert!(editor.scroll_x() > 100.0);
+    editor.load_remote_text("short");
+    assert_eq!(editor.scroll_x(), 0.0);
+    editor.set_scroll_x(10_000.0);
+    assert!(editor.scroll_x() < 100.0);
+
+    // 2. Boot AppState with a connected SSH session + SFTP drawer docked for real FileViewer/OpenWith/SFTP+ flows.
+    let dir = TempDir::new().unwrap();
+    let remote_root = dir.path().join("remote_wave3");
+    fs::create_dir_all(&remote_root).unwrap();
+    fs::write(remote_root.join("a.txt"), "alpha\n").unwrap();
+
+    let (addr, host_pubkey, _shutdown) = spawn_ui_sftp_server(
+        remote_root.clone(),
+        UiTestAuth::Kbi {
+            user: "secops".to_string(),
+            otp: "424242".to_string(),
+        },
+    )
+    .await;
+
+    let paths = ConfigPaths::from_root(dir.path());
+    super::common::seed_fast_test_shell(&paths);
+    let vault = Arc::new(VaultSession::new(
+        VaultConfig {
+            backend: VaultBackend::Keyring,
+            auto_lock_minutes: 30,
+        },
+        Arc::new(InMemorySecretStore::new()),
+        EncryptedVault::open(paths.vault_file()),
+    ));
+    let mut state = AppState::boot_with_paths_and_vault(paths.clone(), Arc::clone(&vault)).unwrap();
+    let _ = state.update(Message::SettingsMinimizeToTrayToggled(false));
+    let _ = state.update(Message::SettingsSave);
+    let win = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(win));
+
+    let known_hosts = dir.path().join("known_hosts");
+    record_known_host_path("127.0.0.1", addr.port(), &host_pubkey, &known_hosts).unwrap();
+    let spec = SshTargetSpec::quick_connect(
+        "Wave3Host",
+        SshConnectConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            username: "secops".to_string(),
+            auth: SshAuthMethod::KeyboardInteractive,
+            known_hosts_path: Some(known_hosts),
+            nodelay: true,
+            term_name: "xterm-256color".to_string(),
+            cols: 80,
+            rows: 24,
+            scrollback_lines: 10_000,
+            ..SshConnectConfig::default()
+        },
+    )
+    .with_agent_connector(Arc::new(OsAgentConnector::default()));
+
+    let _ = state.update(Message::QuickConnectSsh(spec.clone()));
+    let sid = state.active_session_id().expect("ssh session");
+    let gen_id = state.ssh_session(sid).unwrap().ssh_generation();
+    let buffer = Arc::clone(state.ssh_session(sid).unwrap().buffer());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    tokio::spawn(drive_ssh_connect(
+        sid,
+        gen_id,
+        spec,
+        buffer,
+        Arc::clone(&vault),
+        ev_tx,
+    ));
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+            .await
+            .expect("SSH connect timeout")
+            .expect("event channel open");
+        let is_connected = matches!(ev, SshUiEvent::Connected { .. });
+        let is_auth_prompt = matches!(ev, SshUiEvent::AuthPrompt { .. });
+        let _ = state.update(Message::SshEvent {
+            session_id: sid,
+            event: ev,
+        });
+        if is_auth_prompt {
+            let _ = state.update(Message::SshAuthInputChanged {
+                session_id: sid,
+                index: 0,
+                value: "424242".to_string(),
+            });
+            let _ = state.update(Message::SubmitSshAuthPrompt(sid));
+        }
+        if is_connected {
+            break;
+        }
+    }
+
+    if !state.is_sftp_drawer_open_for(sid) {
+        let _ = state.update(Message::ToggleSftpDrawer);
+    }
+
+    let list_gen = state.sftp_drawer().list_generation();
+    let _ = state.update(Message::SftpBrowseResult {
+        session_id: sid,
+        generation: list_gen,
+        result: Ok(termewnal_ssh::RemoteListing {
+            resolved_path: "/srv".to_string(),
+            entries: vec![
+                RemoteDirEntry {
+                    name: "a.txt".to_string(),
+                    path: "/srv/a.txt".to_string(),
+                    kind: RemoteEntryKind::File,
+                    size: 16,
+                    permissions: Some(0o755),
+                    modified_epoch_secs: None,
+                    uid: None,
+                    gid: None,
+                },
+                RemoteDirEntry {
+                    name: "b.txt".to_string(),
+                    path: "/srv/b.txt".to_string(),
+                    kind: RemoteEntryKind::Symlink,
+                    size: 32,
+                    permissions: Some(0o644),
+                    modified_epoch_secs: None,
+                    uid: None,
+                    gid: None,
+                },
+                RemoteDirEntry {
+                    name: "c.bin".to_string(),
+                    path: "/srv/c.bin".to_string(),
+                    kind: RemoteEntryKind::File,
+                    size: 4_000_000,
+                    permissions: Some(0o644),
+                    modified_epoch_secs: None,
+                    uid: None,
+                    gid: None,
+                },
+            ],
+            transport_mode: SftpTransportMode::IsolatedTransferTransport,
+            notice: None,
+        }),
+    });
+
+    // Empty transfer queue renders cleanly without reserving unnecessary tray space.
+    let palette = ThemePalette::for_name("dark");
+    let sftp_state = SftpState::default();
+    drop(render_sftp_panel(
+        sid,
+        state.sftp_drawer(),
+        &sftp_state,
+        None,
+        true,
+        360.0,
+        &palette,
+    ));
+    drop(render_sftp_panel_with_drop_hover(
+        sid,
+        state.sftp_drawer(),
+        &sftp_state,
+        None,
+        true,
+        360.0,
+        true,
+        &palette,
+    ));
+
+    // Merged location bar toggles via SftpSessionBeginEditPath / EscapePressed / SftpSessionCancelEditPath.
+    assert!(!state.sftp_drawer().plus.remote.editing_path);
+    let _ = state.update(Message::SftpSessionBeginEditPath(sid));
+    assert!(state.sftp_drawer().plus.remote.editing_path);
+    let _ = state.update(Message::EscapePressed);
+    assert!(!state.sftp_drawer().plus.remote.editing_path);
+    let _ = state.update(Message::SftpSessionBeginEditPath(sid));
+    assert!(state.sftp_drawer().plus.remote.editing_path);
+    let _ = state.update(Message::SftpSessionCancelEditPath(sid));
+    assert!(!state.sftp_drawer().plus.remote.editing_path);
+
+    // Shift+Click range selection selects contiguous rows and Arrow stepping moves selection.
+    let _ = state.update(Message::SftpSessionRowClicked {
+        session_id: sid,
+        path: "/srv/a.txt".to_string(),
+        ctrl_held: false,
+    });
+    let _ = state.update(Message::SftpSessionShiftClickEntry {
+        session_id: sid,
+        path: "/srv/c.bin".to_string(),
+    });
+    let selected = &state.sftp_drawer().plus.remote.selected_paths;
+    assert_eq!(selected.len(), 3);
+    assert!(selected.contains("/srv/a.txt"));
+    assert!(selected.contains("/srv/b.txt"));
+    assert!(selected.contains("/srv/c.bin"));
+
+    let _ = state.update(Message::SftpSessionStepSelection {
+        session_id: sid,
+        delta: 1,
+    });
+    assert_eq!(
+        state
+            .sftp_drawer()
+            .plus
+            .remote
+            .selected_paths
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["/srv/b.txt".to_string()]
+    );
+    let _ = state.update(Message::WindowNavKeyPressed(WindowNavKey::ArrowDown));
+    assert_eq!(
+        state
+            .sftp_drawer()
+            .plus
+            .remote
+            .selected_paths
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["/srv/c.bin".to_string()]
+    );
+
+    // 3. Failed FileViewer load sets load_failed, disables Switch to Edit / Save, and renders fallback cleanly.
+    let _ = state.update(Message::SftpContextAction(SftpContextActionKind::View));
+    let _ = state.update(Message::SftpRemoteFileReadResult {
+        session_id: sid,
+        request_path: "/srv/c.bin".to_string(),
+        editable: false,
+        result: Err("File exceeds 2 MiB inline preview limit".to_string()),
+    });
+    assert!(matches!(
+        state.sftp_drawer().plus.modal,
+        SftpModalState::FileViewer {
+            load_failed: true,
+            editable: false,
+            saving: false,
+            ..
+        }
+    ));
+    let _ = state.update(Message::SftpModalSwitchToEdit);
+    let _ = state.update(Message::SftpModalSaveFile);
+    assert!(matches!(
+        state.sftp_drawer().plus.modal,
+        SftpModalState::FileViewer {
+            load_failed: true,
+            editable: false,
+            saving: false,
+            ..
+        }
+    ));
+    drop(state.view(win));
+    let _ = state.update(Message::SftpDismissModal(Some(sid)));
+    assert!(matches!(state.sftp_drawer().plus.modal, SftpModalState::None));
+
+    // 4. Open With modal keyboard navigation + long Flatpak command_label rendering.
+    let rec_path = PathBuf::from("/usr/share/applications/code.desktop");
+    let flatpak_path = PathBuf::from("/var/lib/flatpak/exports/share/applications/org.gimp.GIMP.desktop");
+    let _ = state.update(Message::SftpContextAction(SftpContextActionKind::OpenWith));
+    let _ = state.update(Message::SftpOpenWithAppsLoaded {
+        session_id: sid,
+        remote_path: "/srv/c.bin".to_string(),
+        apps: vec![
+            InstalledApp {
+                id: "code.desktop".to_string(),
+                name: "Visual Studio Code".to_string(),
+                subtitle: Some("Code Editor".to_string()),
+                launch_path: rec_path.clone(),
+                command_label: "code".to_string(),
+                mime_types: vec!["text/plain".to_string()],
+                is_default: false,
+                is_recommended: true,
+                terminal: false,
+            },
+            InstalledApp {
+                id: "org.gimp.GIMP.desktop".to_string(),
+                name: "GNU Image Manipulation Program".to_string(),
+                subtitle: Some("Very long subtitle description that should clip cleanly inside Open With row".to_string()),
+                launch_path: flatpak_path.clone(),
+                command_label: "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=gimp-2.10 org.gimp.GIMP".to_string(),
+                mime_types: vec![],
+                is_default: false,
+                is_recommended: false,
+                terminal: false,
+            },
+        ],
+    });
+    if let SftpModalState::OpenWith {
+        selected_launch_path,
+        ..
+    } = &state.sftp_drawer().plus.modal
+    {
+        // Recommended section appears first even if listed second in raw catalog vector.
+        assert_eq!(selected_launch_path.as_ref(), Some(&rec_path));
+    } else {
+        panic!("expected OpenWith modal");
+    }
+    drop(state.view(win));
+    let _ = state.update(Message::WindowNavKeyPressed(WindowNavKey::ArrowDown));
+    if let SftpModalState::OpenWith {
+        selected_launch_path,
+        ..
+    } = &state.sftp_drawer().plus.modal
+    {
+        assert_eq!(selected_launch_path.as_ref(), Some(&flatpak_path));
+    }
+    let _ = state.update(Message::SftpOpenWithSelectPrev);
+    if let SftpModalState::OpenWith {
+        selected_launch_path,
+        ..
+    } = &state.sftp_drawer().plus.modal
+    {
+        assert_eq!(selected_launch_path.as_ref(), Some(&rec_path));
+    }
+    let _ = state.update(Message::EscapePressed);
+
+    // 5. Transfer ETA formatting and bulk Pause All / Resume All / Retry Failed actions.
+    assert_eq!(format_transfer_eta(10_000, 1_000), "10s");
+    assert_eq!(format_transfer_eta(125_000, 1_000), "2m 05s");
+    assert_eq!(format_transfer_eta(3_660_000, 1_000), "1h 01m");
+    assert_eq!(format_transfer_eta(100, 0), "<1s");
+
+    let file_a = dir.path().join("wave3_a.txt");
+    let file_b = dir.path().join("wave3_b.txt");
+    fs::write(&file_a, b"alpha").unwrap();
+    fs::write(&file_b, b"bravo").unwrap();
+    let _ = state.update(Message::FileDropped {
+        session_id: sid,
+        path: file_a,
+        shift_held: true,
+    });
+    let _ = state.update(Message::FileDropped {
+        session_id: sid,
+        path: file_b,
+        shift_held: true,
+    });
+    assert_eq!(state.sftp_drawer().transfers().len(), 2);
+
+    let _ = state.update(Message::PauseAllTransfers);
+    assert!(
+        state
+            .sftp_drawer()
+            .transfers()
+            .iter()
+            .all(|t| matches!(t.status, TransferStatus::Paused))
+    );
+    drop(render_sftp_panel(
+        sid,
+        state.sftp_drawer(),
+        &sftp_state,
+        None,
+        true,
+        360.0,
+        &palette,
+    ));
+
+    let _ = state.update(Message::ResumeAllTransfers);
+    assert!(
+        state
+            .sftp_drawer()
+            .transfers()
+            .iter()
+            .all(|t| matches!(t.status, TransferStatus::Queued))
+    );
+
+    let first_id = state.sftp_drawer().transfers()[0].id;
+    let _ = state.update(Message::CancelTransfer(first_id));
+    assert_eq!(state.sftp_drawer().transfers()[0].status, TransferStatus::Cancelled);
+    let _ = state.update(Message::RetryFailedTransfers);
+    assert_eq!(state.sftp_drawer().transfers()[0].status, TransferStatus::Queued);
+}
+

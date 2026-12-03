@@ -5,7 +5,9 @@ use iced::advanced::overlay;
 use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
-use iced::widget::{Id, button, column, container, mouse_area, opaque, row, space, stack, text};
+use iced::widget::{
+    Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle, Size,
     Theme, Vector, mouse,
@@ -16,8 +18,8 @@ use crate::app::{LaunchDisposition, Message, SessionId};
 use crate::sidebar::UNGROUPED_LABEL;
 use crate::ui_theme::{
     ChromePalette, FONT_BODY, FONT_META, PillTone, hairline_h, list_row_button_style,
-    modal_card_style, modal_width, mono_font, pill_button_style, styled_input_style, ui_font,
-    ui_font_semibold,
+    modal_card_style, modal_width, mono_font, pill_button_style, styled_input_style,
+    tabby_scrollable_style, ui_font, ui_font_semibold,
 };
 use crate::workspace::{SplitAxis, TabId};
 
@@ -298,22 +300,65 @@ pub fn render_context_menu_overlay<'a>(
 
     let (kind, pos) = state.active.as_ref()?;
     let menu_w = 248.0_f32;
-    let menu_h = match kind {
-        ContextMenuKind::Terminal { .. } => 340.0_f32,
-        ContextMenuKind::Tab { .. } => 280.0_f32,
-        ContextMenuKind::Sidebar {
-            profile_id,
-            available_groups,
+    let estimated_h = match kind {
+        ContextMenuKind::Terminal {
+            has_selection,
+            is_ssh,
             ..
         } => {
+            let rows = 10 + usize::from(*has_selection) + usize::from(*is_ssh);
+            (rows as f32) * 31.0 + 3.0 * 9.0 + 16.0
+        }
+        ContextMenuKind::Tab {
+            pinned,
+            can_close_others,
+            can_close_right,
+            ..
+        } => {
+            let rows =
+                3 + usize::from(*can_close_others) + usize::from(*can_close_right) + usize::from(!*pinned);
+            (rows as f32) * 31.0 + 48.0 + 9.0 + 16.0
+        }
+        ContextMenuKind::Sidebar {
+            group_name,
+            profile_id,
+            profile_name,
+            available_groups,
+        } => {
             if profile_id.is_some() {
-                (230.0 + (available_groups.len() as f32 * 30.0)).min(440.0)
+                let extra_groups = available_groups
+                    .iter()
+                    .filter(|target| {
+                        !group_name
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(target))
+                    })
+                    .count();
+                let has_ungrouped_move = group_name
+                    .as_deref()
+                    .is_some_and(|g| !g.trim().is_empty() && !g.eq_ignore_ascii_case(UNGROUPED_LABEL));
+                let rows = 6
+                    + usize::from(profile_name.is_some())
+                    + extra_groups
+                    + usize::from(has_ungrouped_move);
+                (rows as f32) * 31.0 + 2.0 * 9.0 + 16.0
+            } else if let Some(gname) = group_name {
+                if !gname.eq_ignore_ascii_case(UNGROUPED_LABEL) {
+                    4.0 * 31.0 + 9.0 + 16.0
+                } else {
+                    2.0 * 31.0 + 16.0
+                }
             } else {
-                200.0
+                5.0 * 31.0 + 9.0 + 16.0
             }
         }
-        ContextMenuKind::Tunnel { .. } => 170.0_f32,
+        ContextMenuKind::Tunnel { can_reconnect, .. } => {
+            let rows = 4 + usize::from(*can_reconnect);
+            (rows as f32) * 31.0 + 9.0 + 16.0
+        }
     };
+    let max_menu_h = (window_height - 24.0).max(120.0);
+    let menu_h = estimated_h.min(max_menu_h);
     let left = pos.x.clamp(8.0, (window_width - menu_w - 12.0).max(8.0));
     let top = pos.y.clamp(8.0, (window_height - menu_h - 12.0).max(8.0));
 
@@ -651,10 +696,15 @@ pub fn render_context_menu_overlay<'a>(
         }
     };
 
-    let card = container(items)
-        .width(Length::Fixed(menu_w))
-        .padding(6)
-        .style(move |_| modal_card_style(chrome, false));
+    let card = container(
+        scrollable(items)
+            .height(Length::Shrink)
+            .style(tabby_scrollable_style(chrome)),
+    )
+    .width(Length::Fixed(menu_w))
+    .max_height(max_menu_h)
+    .padding(6)
+    .style(move |_| modal_card_style(chrome, false));
 
     let scrim = mouse_area(
         container(space::horizontal().width(Length::Fill).height(Length::Fill))

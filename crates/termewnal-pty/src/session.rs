@@ -561,6 +561,15 @@ impl PtySession {
         self.buffer.search_scrollback(query)
     }
 
+    /// Searches scrollback history and visible screen using explicit [`SearchOptions`].
+    pub fn search_scrollback_with_options(
+        &self,
+        query: &str,
+        opts: crate::ergonomics::SearchOptions,
+    ) -> Result<Vec<GridSearchMatch>, String> {
+        self.buffer.search_scrollback_with_options(query, opts)
+    }
+
     /// Scrolls the viewport if needed so `target` becomes visible, returning the new offset.
     pub fn scroll_to_match(&self, target: GridSearchMatch) -> usize {
         self.buffer.scroll_to_match(target)

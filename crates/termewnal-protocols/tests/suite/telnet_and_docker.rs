@@ -293,3 +293,78 @@ fn docker_discovery_parses_containers_and_builds_exec_shell_spec() {
     };
     assert!(ContainerExecConfig::from_profile_target(&unused_check).is_some());
 }
+
+struct FailingCliRunner;
+
+impl CommandOutputRunner for FailingCliRunner {
+    fn run_stdout(&self, program: &str, _args: &[&str]) -> Result<String, ProtocolError> {
+        Err(ProtocolError::Docker(format!("{program} daemon not running")))
+    }
+}
+
+#[test]
+fn docker_discovery_reports_diagnostics_when_all_runtimes_fail() {
+    let discovery = DockerDiscovery::new(Box::new(FailingCliRunner));
+    let (containers, err) = discovery.list_all_containers_with_diagnostics(false);
+    assert!(containers.is_empty());
+    let msg = err.expect("expected combined diagnostic error");
+    assert!(msg.contains("Docker"));
+    assert!(msg.contains("Podman"));
+}
+
+#[tokio::test]
+async fn telnet_write_sink_escapes_ff_bytes_for_zmodem_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = sock.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+            if received.windows(4).any(|w| w == [0x41, 0xFF, 0xFF, 0x42]) {
+                break;
+            }
+        }
+        let _ = tx.send(received);
+    });
+
+    let cfg = TelnetConnectConfig {
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        term_name: "xterm-256color".to_string(),
+        cols: 80,
+        rows: 24,
+        connect_timeout: Duration::from_secs(2),
+        auto_reconnect: false,
+        reconnect_delay: Duration::from_millis(50),
+        login_scripts: Vec::new(),
+    };
+    let buffer = Arc::new(TerminalBuffer::new(80, 24, 256));
+    let session = TelnetSession::connect_on_buffer(cfg, Arc::clone(&buffer));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while session.status() != ProtocolStatus::Connected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(session.status(), ProtocolStatus::Connected);
+
+    // Output interceptor replies go through TerminalBuffer's `write_sink` (`TelnetWriteSink`).
+    buffer.set_output_interceptor(Some(Box::new(|_incoming| {
+        (Vec::new(), vec![0x41, 0xFF, 0x42])
+    })));
+    let _ = buffer.run_output_interceptor(b"trigger");
+
+    let wire = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timed out waiting for Telnet wire bytes")
+        .expect("server task dropped");
+    assert!(
+        wire.windows(4).any(|w| w == [0x41, 0xFF, 0xFF, 0x42]),
+        "expected escaped IAC 0xFF 0xFF on wire, got: {wire:02x?}"
+    );
+    session.disconnect();
+}

@@ -77,8 +77,9 @@ pub use sftp_drawer::{
 pub use sftp_plus::{
     FileBrowserEntry, SftpClipboard, SftpClipboardOp, SftpContextActionKind,
     SftpContextMenuState, SftpModalState, SftpPaneBrowseState, SftpPlusState, SftpSortColumn,
-    WatchedRemoteFile, render_sftp_context_menu_overlay, render_sftp_panel, render_sftp_plus_modal,
-    visible_remote_entries,
+    WatchedRemoteFile, remote_path_breadcrumbs, render_sftp_context_menu_overlay,
+    render_sftp_panel, render_sftp_plus_modal, visible_remote_entries,
+    visible_remote_entries_cached,
 };
 pub use remote_editor::{
     EditorLineEnding, EditorMatch, EditorSearchOptions, RemoteEditor, RemoteEditorEvent,
@@ -91,8 +92,9 @@ pub use sidebar::{
     UNGROUPED_LABEL,
 };
 pub use ssh_ui::{
-    AuthPromptResponder, HostKeyResponder, MitmAlert, SshAuthPrompt, SshTargetSpec, SshUiEvent,
-    SshUiState, drive_ssh_connect,
+    AuthPromptReply, AuthPromptResponder, HostKeyResponder, MitmAlert,
+    STANDALONE_TUNNEL_PROMPT_SESSION_ID, SshAuthPrompt, SshTargetSpec, SshUiEvent, SshUiState,
+    drive_ssh_connect,
 };
 pub use status_bar::{
     RecoveryNoticeKind, SessionKindLabel, SessionStatusHook, StatusBarAction, StatusBarSnapshot,
@@ -107,7 +109,7 @@ pub use terminal_ergonomics::{
 };
 pub use terminal_widget::{
     ImeComposition, ImeUpdate, TerminalPalette, TerminalViewOptions, TerminalViewport,
-    ime_cursor_anchor_rect, key_event_to_bytes,
+    ime_cursor_anchor_rect, key_event_to_bytes, key_event_to_bytes_with_options,
 };
 pub use tunnel_ui::{
     AdHocTunnelRule, PendingPublicBindWarning, TunnelCreateForm, TunnelUiState,

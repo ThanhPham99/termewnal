@@ -11,8 +11,9 @@ use termewnal_core::{
 };
 use termewnal_pty::TerminalBuffer;
 use termewnal_ssh::{
-    AgentConnector, BoxFuture, ConnectionSupervisor, HostKeyDecision, HostKeyPrompt,
-    InteractivePromptItem, JumpHopSpec, KeyboardInteractiveChallenge, OsAgentConnector,
+    AgentConnector, AuthPromptSubmission, BoxFuture, ConnectionSupervisor, HostKeyDecision,
+    HostKeyPrompt, InteractivePromptItem, JumpHopSpec, KeyboardInteractiveChallenge,
+    OsAgentConnector, PassphrasePromptRequest, PasswordPromptRequest, RememberedCredentialKind,
     SshConnectConfig, SshInteractionHandler, SshSession, SupervisorConfig, SupervisorEvent,
     TransportStatus,
 };
@@ -21,9 +22,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::app::{Message, SessionId};
 use crate::ui_theme::{
-    ChromePalette, PillTone, pill_button_style, status_dot, styled_input_style,
-    tabby_scrollable_style,
+    ChromePalette, PillTone, apple_checkbox, modal_overlay, modal_width, mono_font,
+    pill_button_style, status_dot, styled_input_style, tabby_scrollable_style,
 };
+
+/// Sentinel `SessionId` used for interactive TOFU/auth/MITM prompts owned by standalone SSH tunnels.
+pub const STANDALONE_TUNNEL_PROMPT_SESSION_ID: SessionId = SessionId(0);
 
 /// Returns a deterministic widget focus [`Id`] for `session_id`'s SSH auth prompt field `index`.
 pub fn auth_prompt_input_id(session_id: SessionId, index: usize) -> Id {
@@ -33,8 +37,15 @@ pub fn auth_prompt_input_id(session_id: SessionId, index: usize) -> Id {
 /// Shared oneshot responder resolving a TOFU unknown-host prompt.
 pub type HostKeyResponder = Arc<Mutex<Option<oneshot::Sender<HostKeyDecision>>>>;
 
+/// Interactive auth prompt reply carrying secret inputs and the user's "Remember in Vault" choice.
+#[derive(Clone)]
+pub struct AuthPromptReply {
+    pub answers: Vec<Zeroizing<String>>,
+    pub remember_in_vault: bool,
+}
+
 /// Shared oneshot responder resolving interactive passphrase, password, or 2FA/OTP prompts.
-pub type AuthPromptResponder = Arc<Mutex<Option<oneshot::Sender<Option<Vec<Zeroizing<String>>>>>>>;
+pub type AuthPromptResponder = Arc<Mutex<Option<oneshot::Sender<Option<AuthPromptReply>>>>>;
 
 /// Target metadata and connection configuration for opening or restoring an SSH `Session`.
 #[derive(Clone)]
@@ -161,23 +172,78 @@ impl SshTargetSpec {
 /// Interactive SSH authentication prompt displayed to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshAuthPrompt {
-    Passphrase { key_path: PathBuf },
-    Password { username: String, host: String },
+    Passphrase {
+        key_path: PathBuf,
+        target_label: String,
+        attempt: u8,
+        max_attempts: u8,
+        failure_reason: Option<String>,
+        can_remember: bool,
+        default_remember: bool,
+    },
+    Password {
+        username: String,
+        host: String,
+        attempt: u8,
+        max_attempts: u8,
+        failure_reason: Option<String>,
+        can_remember: bool,
+        default_remember: bool,
+    },
     KeyboardInteractive(KeyboardInteractiveChallenge),
 }
 
 impl SshAuthPrompt {
     fn prompt_items(&self) -> Vec<InteractivePromptItem> {
         match self {
-            Self::Passphrase { key_path } => vec![InteractivePromptItem {
+            Self::Passphrase { key_path, .. } => vec![InteractivePromptItem {
                 prompt: format!("Passphrase for {}: ", key_path.display()),
                 echo: false,
             }],
-            Self::Password { username, host } => vec![InteractivePromptItem {
+            Self::Password { username, host, .. } => vec![InteractivePromptItem {
                 prompt: format!("Password for {username}@{host}: "),
                 echo: false,
             }],
             Self::KeyboardInteractive(challenge) => challenge.prompts.clone(),
+        }
+    }
+
+    fn can_remember(&self) -> bool {
+        match self {
+            Self::Passphrase { can_remember, .. } | Self::Password { can_remember, .. } => {
+                *can_remember
+            }
+            Self::KeyboardInteractive(_) => false,
+        }
+    }
+
+    fn default_remember(&self) -> bool {
+        match self {
+            Self::Passphrase {
+                default_remember, ..
+            }
+            | Self::Password {
+                default_remember, ..
+            } => *default_remember,
+            Self::KeyboardInteractive(_) => false,
+        }
+    }
+
+    fn failure_banner(&self) -> Option<String> {
+        match self {
+            Self::Passphrase {
+                attempt,
+                max_attempts,
+                failure_reason: Some(reason),
+                ..
+            }
+            | Self::Password {
+                attempt,
+                max_attempts,
+                failure_reason: Some(reason),
+                ..
+            } => Some(format!("Attempt {attempt}/{max_attempts}: {reason}")),
+            _ => None,
         }
     }
 }
@@ -220,6 +286,11 @@ pub enum SshUiEvent {
         generation: u64,
         prompt: SshAuthPrompt,
         responder: AuthPromptResponder,
+    },
+    CredentialRemembered {
+        generation: u64,
+        kind: RememberedCredentialKind,
+        secret: Zeroizing<String>,
     },
     MitmBlocked {
         generation: u64,
@@ -267,6 +338,13 @@ impl fmt::Debug for SshUiEvent {
                 .field("generation", generation)
                 .field("prompt", prompt)
                 .finish(),
+            Self::CredentialRemembered {
+                generation, kind, ..
+            } => f
+                .debug_struct("CredentialRemembered")
+                .field("generation", generation)
+                .field("kind", kind)
+                .finish(),
             Self::MitmBlocked { generation, alert } => f
                 .debug_struct("MitmBlocked")
                 .field("generation", generation)
@@ -292,6 +370,7 @@ struct PendingAuthState {
     prompt: SshAuthPrompt,
     items: Vec<InteractivePromptItem>,
     drafts: Vec<Zeroizing<String>>,
+    remember_in_vault: bool,
     responder: AuthPromptResponder,
 }
 
@@ -408,11 +487,13 @@ impl SshUiState {
     ) {
         let items = prompt.prompt_items();
         let drafts = vec![Zeroizing::new(String::new()); items.len()];
+        let remember_in_vault = prompt.default_remember();
         self.auth_queue.push_back(PendingAuthState {
             session_id,
             prompt,
             items,
             drafts,
+            remember_in_vault,
             responder,
         });
     }
@@ -430,6 +511,25 @@ impl SshUiState {
         }
     }
 
+    /// Updates the "Remember in Vault" toggle on the active auth prompt for `session_id`.
+    pub fn set_auth_remember(&mut self, session_id: SessionId, remember: bool) {
+        if let Some(entry) = self
+            .auth_queue
+            .iter_mut()
+            .find(|entry| entry.session_id == session_id)
+        {
+            entry.remember_in_vault = remember;
+        }
+    }
+
+    /// Returns the current "Remember in Vault" toggle value for `session_id`'s active auth prompt.
+    pub fn auth_remember_for_session(&self, session_id: SessionId) -> Option<bool> {
+        self.auth_queue
+            .iter()
+            .find(|entry| entry.session_id == session_id)
+            .map(|entry| entry.remember_in_vault)
+    }
+
     /// Submits the entered auth answers for `session_id` and zeroizes the UI draft buffers.
     pub fn submit_auth_prompt(&mut self, session_id: SessionId) {
         if let Some(pos) = self
@@ -439,10 +539,14 @@ impl SshUiState {
             && let Some(mut entry) = self.auth_queue.remove(pos)
         {
             let answers = std::mem::take(&mut entry.drafts);
+            let remember_in_vault = entry.remember_in_vault;
             if let Ok(mut guard) = entry.responder.lock()
                 && let Some(tx) = guard.take()
             {
-                let _ = tx.send(Some(answers));
+                let _ = tx.send(Some(AuthPromptReply {
+                    answers,
+                    remember_in_vault,
+                }));
             }
         }
     }
@@ -518,27 +622,50 @@ impl SshUiState {
     ) -> Option<Element<'_, Message, Theme, iced::Renderer>> {
         let alert = self.mitm_alerts.get(&session_id)?;
         let chrome = ChromePalette::from_palette(palette);
-        let summary = format!(
-            "HOST KEY VERIFICATION FAILED (POSSIBLE MITM ATTACK) for {}:{} (known_hosts line {}, {}) — Expected {}, Received {}",
-            alert.host,
-            alert.port,
-            alert.line,
-            alert.key_type,
-            alert.expected_fingerprint,
-            alert.received_fingerprint
+        let fingerprint_info = format!(
+            "known_hosts line {}, {} — Expected {}, Received {}",
+            alert.line, alert.key_type, alert.expected_fingerprint, alert.received_fingerprint
         );
-        let banner = container(
+        let left_info = column![
             row![
                 status_dot(chrome.danger),
-                text(summary).size(12).color(chrome.text_primary),
-                button(text("Dismiss").size(11))
-                    .padding([4, 10])
-                    .style(pill_button_style(chrome, PillTone::Subtle))
-                    .on_press(Message::DismissMitmAlert(alert.session_id)),
+                text(format!(
+                    "HOST KEY VERIFICATION FAILED (POSSIBLE MITM ATTACK) for {}:{}",
+                    alert.host, alert.port
+                ))
+                .size(12)
+                .color(chrome.text_primary),
             ]
-            .spacing(10)
-            .wrap()
-            .vertical_spacing(6),
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(fingerprint_info)
+                .size(11)
+                .font(mono_font())
+                .color(chrome.text_secondary),
+        ]
+        .spacing(4);
+        let actions = row![
+            button(text("Copy Fingerprint").size(11))
+                .padding([4, 10])
+                .style(pill_button_style(chrome, PillTone::Subtle))
+                .on_press(Message::CopyClipboardText(
+                    alert.received_fingerprint.clone()
+                )),
+            button(text("Reset & Retry").size(11))
+                .padding([4, 10])
+                .style(pill_button_style(chrome, PillTone::Danger))
+                .on_press(Message::ResetMitmBlock(alert.session_id)),
+            button(text("Dismiss").size(11))
+                .padding([4, 10])
+                .style(pill_button_style(chrome, PillTone::Subtle))
+                .on_press(Message::DismissMitmAlert(alert.session_id)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let banner = container(
+            row![container(left_info).width(Length::Fill), actions]
+                .spacing(10)
+                .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding([8, 12])
@@ -582,46 +709,65 @@ impl SshUiState {
             .clamp(200.0, 560.0)
             .min(pane_avail_w.max(200.0));
 
-        let inner = scrollable(
-            column![
-                row![
-                    status_dot(chrome.warning),
-                    text(format!(
-                        "Unknown SSH Host Key: {}:{} ({})",
-                        prompt.host, prompt.port, prompt.key_type
-                    ))
-                    .size(13)
-                    .color(chrome.text_primary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text(format!("SHA256 Fingerprint: {}", prompt.fingerprint_sha256))
-                    .size(12)
-                    .color(chrome.text_secondary),
-                row![
-                    button(text("Trust & Save to known_hosts").size(12))
-                        .padding([5, 12])
-                        .style(pill_button_style(chrome, PillTone::Primary))
-                        .on_press(Message::RespondHostKeyPrompt {
-                            session_id: sid,
-                            accept: true,
-                        }),
-                    button(text("Reject").size(12))
-                        .padding([5, 12])
-                        .style(pill_button_style(chrome, PillTone::Danger))
-                        .on_press(Message::RespondHostKeyPrompt {
-                            session_id: sid,
-                            accept: false,
-                        }),
-                ]
-                .spacing(8)
-                .wrap()
-                .vertical_spacing(6),
+        let mut col = column![
+            row![
+                status_dot(chrome.warning),
+                text(format!(
+                    "Unknown SSH Host Key: {}:{} ({})",
+                    prompt.host, prompt.port, prompt.key_type
+                ))
+                .size(13)
+                .color(chrome.text_primary),
             ]
-            .spacing(8),
-        )
-        .height(Length::Shrink)
-        .style(tabby_scrollable_style(chrome));
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!("SHA256 Fingerprint: {}", prompt.fingerprint_sha256))
+                .size(12)
+                .font(mono_font())
+                .color(chrome.text_secondary),
+        ]
+        .spacing(8);
+        if !prompt.existing_other_algorithms.is_empty() {
+            col = col.push(
+                text(format!(
+                    "Warning: known_hosts already contains key(s) for this host using different algorithm(s): {}",
+                    prompt.existing_other_algorithms.join(", ")
+                ))
+                .size(11)
+                .color(chrome.warning),
+            );
+        }
+        col = col.push(
+            row![
+                button(text("Trust & Save to known_hosts").size(12))
+                    .padding([5, 12])
+                    .style(pill_button_style(chrome, PillTone::Primary))
+                    .on_press(Message::RespondHostKeyPrompt {
+                        session_id: sid,
+                        accept: true,
+                    }),
+                button(text("Copy Fingerprint").size(12))
+                    .padding([5, 12])
+                    .style(pill_button_style(chrome, PillTone::Subtle))
+                    .on_press(Message::CopyClipboardText(
+                        prompt.fingerprint_sha256.clone()
+                    )),
+                button(text("Reject").size(12))
+                    .padding([5, 12])
+                    .style(pill_button_style(chrome, PillTone::Danger))
+                    .on_press(Message::RespondHostKeyPrompt {
+                        session_id: sid,
+                        accept: false,
+                    }),
+            ]
+            .spacing(8)
+            .wrap()
+            .vertical_spacing(6),
+        );
+
+        let inner = scrollable(col)
+            .height(Length::Shrink)
+            .style(tabby_scrollable_style(chrome));
 
         let card = container(inner)
             .id(Id::from(format!("ssh-tofu-card-{}", sid.0)))
@@ -670,10 +816,21 @@ impl SshUiState {
         let input_w = (card_w - 40.0).clamp(140.0, 260.0);
 
         let header = match &entry.prompt {
-            SshAuthPrompt::Passphrase { key_path } => {
-                format!("Private Key Passphrase Required ({})", key_path.display())
+            SshAuthPrompt::Passphrase {
+                key_path,
+                target_label,
+                ..
+            } => {
+                if target_label.is_empty() {
+                    format!("Private Key Passphrase Required ({})", key_path.display())
+                } else {
+                    format!(
+                        "Private Key Passphrase Required for {target_label} ({})",
+                        key_path.display()
+                    )
+                }
             }
-            SshAuthPrompt::Password { username, host } => {
+            SshAuthPrompt::Password { username, host, .. } => {
                 format!("SSH Password Required ({username}@{host})")
             }
             SshAuthPrompt::KeyboardInteractive(challenge) => {
@@ -700,6 +857,22 @@ impl SshUiState {
             .align_y(Alignment::Center)
         ]
         .spacing(8);
+        if let Some(failure_msg) = entry.prompt.failure_banner() {
+            col = col.push(
+                container(text(failure_msg).size(12).color(chrome.danger))
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(chrome.danger_soft)),
+                        border: Border {
+                            color: chrome.danger,
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
         for (idx, item) in entry.items.iter().enumerate() {
             let val = entry
                 .drafts
@@ -732,6 +905,18 @@ impl SshUiState {
             );
         }
 
+        if entry.prompt.can_remember() {
+            col = col.push(apple_checkbox(
+                entry.remember_in_vault,
+                "Remember in Vault",
+                move |remember| Message::SshAuthRememberToggled {
+                    session_id: sid,
+                    remember,
+                },
+                chrome,
+            ));
+        }
+
         col = col.push(
             row![
                 button(text("Submit").size(12))
@@ -755,7 +940,7 @@ impl SshUiState {
             )
             .id(Id::from(format!("ssh-auth-card-{}", sid.0)))
             .width(Length::Fixed(card_w))
-            .max_height(240.0)
+            .max_height(280.0)
             .padding([10, 14])
             .style(move |_| container::Style {
                 background: Some(Background::Color(chrome.panel_bg)),
@@ -799,7 +984,18 @@ impl SshUiState {
         ]
         .spacing(8);
 
-        if !blocked_by_mitm {
+        if blocked_by_mitm {
+            bar = bar.push(
+                button(
+                    text("Reset & Retry")
+                        .size(12)
+                        .font(crate::ui_theme::ui_font_medium()),
+                )
+                .padding([3, 10])
+                .style(crate::ui_theme::tab_bar_button_style(chrome, false, true))
+                .on_press(Message::ResetMitmBlock(session_id)),
+            );
+        } else {
             bar = bar.push(
                 button(
                     text("Connect")
@@ -827,6 +1023,57 @@ impl SshUiState {
             })
             .into()
     }
+
+    /// Renders active TOFU, interactive auth, or MITM prompts for standalone SSH tunnels as a modal overlay.
+    pub fn view_standalone_prompts(
+        &self,
+        palette: &ThemePalette,
+    ) -> Option<Element<'_, Message, Theme, iced::Renderer>> {
+        self.view_standalone_prompts_responsive(palette, 1280.0)
+    }
+
+    /// Renders active TOFU, interactive auth, or MITM prompts for standalone SSH tunnels clamped to `window_width`.
+    pub fn view_standalone_prompts_responsive(
+        &self,
+        palette: &ThemePalette,
+        window_width: f32,
+    ) -> Option<Element<'_, Message, Theme, iced::Renderer>> {
+        let card_w = modal_width(560.0, window_width);
+        let mut col = column![].spacing(10).width(Length::Shrink);
+        let mut any = false;
+        if let Some(mitm) =
+            self.view_mitm_alert_for_session(STANDALONE_TUNNEL_PROMPT_SESSION_ID, palette)
+        {
+            col = col.push(mitm);
+            any = true;
+        }
+        if let Some(tofu) =
+            self.view_tofu_modal_for_session(STANDALONE_TUNNEL_PROMPT_SESSION_ID, card_w, palette)
+        {
+            col = col.push(tofu);
+            any = true;
+        }
+        if let Some(auth) =
+            self.view_auth_prompt_for_session(STANDALONE_TUNNEL_PROMPT_SESSION_ID, card_w, palette)
+        {
+            col = col.push(auth);
+            any = true;
+        }
+        if !any {
+            return None;
+        }
+        Some(modal_overlay(col.into(), None, 24.0))
+    }
+}
+
+/// Creates a UI-bridged [`SshInteractionHandler`] for standalone SSH tunnels.
+pub fn standalone_tunnel_interaction_handler(
+    events_tx: mpsc::UnboundedSender<SshUiEvent>,
+) -> Arc<dyn SshInteractionHandler> {
+    Arc::new(UiSshInteractionHandler {
+        generation: 0,
+        events_tx,
+    })
 }
 
 struct UiSshInteractionHandler {
@@ -856,17 +1103,19 @@ impl SshInteractionHandler for UiSshInteractionHandler {
     }
 
     fn prompt_key_passphrase(&self, key_path: &Path) -> BoxFuture<'_, Option<Zeroizing<String>>> {
-        let generation = self.generation;
-        let tx = self.events_tx.clone();
         let path = key_path.to_path_buf();
         Box::pin(async move {
-            let mut answers = request_auth_inputs(
-                &tx,
-                generation,
-                SshAuthPrompt::Passphrase { key_path: path },
-            )
-            .await?;
-            answers.drain(..).next()
+            self.prompt_key_passphrase_with_context(PassphrasePromptRequest {
+                key_path: path,
+                target_label: String::new(),
+                attempt: 1,
+                max_attempts: 1,
+                failure_reason: None,
+                can_remember: true,
+                default_remember: false,
+            })
+            .await
+            .map(|sub| sub.secret)
         })
     }
 
@@ -875,21 +1124,20 @@ impl SshInteractionHandler for UiSshInteractionHandler {
         username: &str,
         host: &str,
     ) -> BoxFuture<'_, Option<Zeroizing<String>>> {
-        let generation = self.generation;
-        let tx = self.events_tx.clone();
-        let user = username.to_string();
+        let username = username.to_string();
         let host = host.to_string();
         Box::pin(async move {
-            let mut answers = request_auth_inputs(
-                &tx,
-                generation,
-                SshAuthPrompt::Password {
-                    username: user,
-                    host,
-                },
-            )
-            .await?;
-            answers.drain(..).next()
+            self.prompt_password_with_context(PasswordPromptRequest {
+                username,
+                host,
+                attempt: 1,
+                max_attempts: 1,
+                failure_reason: None,
+                can_remember: true,
+                default_remember: false,
+            })
+            .await
+            .map(|sub| sub.secret)
         })
     }
 
@@ -902,6 +1150,85 @@ impl SshInteractionHandler for UiSshInteractionHandler {
         Box::pin(async move {
             request_auth_inputs(&tx, generation, SshAuthPrompt::KeyboardInteractive(challenge))
                 .await
+                .map(|reply| reply.answers)
+        })
+    }
+
+    fn supports_interactive_retry(&self) -> bool {
+        true
+    }
+
+    fn prompt_password_with_context(
+        &self,
+        request: PasswordPromptRequest,
+    ) -> BoxFuture<'_, Option<AuthPromptSubmission>> {
+        let generation = self.generation;
+        let tx = self.events_tx.clone();
+        Box::pin(async move {
+            let mut reply = request_auth_inputs(
+                &tx,
+                generation,
+                SshAuthPrompt::Password {
+                    username: request.username,
+                    host: request.host,
+                    attempt: request.attempt,
+                    max_attempts: request.max_attempts,
+                    failure_reason: request.failure_reason,
+                    can_remember: request.can_remember,
+                    default_remember: request.default_remember,
+                },
+            )
+            .await?;
+            let secret = reply.answers.drain(..).next()?;
+            Some(AuthPromptSubmission {
+                secret,
+                remember_in_vault: reply.remember_in_vault,
+            })
+        })
+    }
+
+    fn prompt_key_passphrase_with_context(
+        &self,
+        request: PassphrasePromptRequest,
+    ) -> BoxFuture<'_, Option<AuthPromptSubmission>> {
+        let generation = self.generation;
+        let tx = self.events_tx.clone();
+        Box::pin(async move {
+            let mut reply = request_auth_inputs(
+                &tx,
+                generation,
+                SshAuthPrompt::Passphrase {
+                    key_path: request.key_path,
+                    target_label: request.target_label,
+                    attempt: request.attempt,
+                    max_attempts: request.max_attempts,
+                    failure_reason: request.failure_reason,
+                    can_remember: request.can_remember,
+                    default_remember: request.default_remember,
+                },
+            )
+            .await?;
+            let secret = reply.answers.drain(..).next()?;
+            Some(AuthPromptSubmission {
+                secret,
+                remember_in_vault: reply.remember_in_vault,
+            })
+        })
+    }
+
+    fn on_credential_remembered(
+        &self,
+        kind: RememberedCredentialKind,
+        secret: Zeroizing<String>,
+    ) -> BoxFuture<'_, ()> {
+        let generation = self.generation;
+        let tx = self.events_tx.clone();
+        Box::pin(async move {
+            let _ = tx.send(SshUiEvent::CredentialRemembered {
+                generation,
+                kind,
+                secret,
+            });
         })
     }
 }
@@ -910,7 +1237,7 @@ async fn request_auth_inputs(
     events_tx: &mpsc::UnboundedSender<SshUiEvent>,
     generation: u64,
     prompt: SshAuthPrompt,
-) -> Option<Vec<Zeroizing<String>>> {
+) -> Option<AuthPromptReply> {
     let (reply_tx, reply_rx) = oneshot::channel();
     let responder = Arc::new(Mutex::new(Some(reply_tx)));
     events_tx

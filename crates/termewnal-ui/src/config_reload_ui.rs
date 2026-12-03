@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use iced::widget::{button, column, container, row, space, text, text_input};
+use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Border, Element, Length, Theme};
 use termewnal_core::{
     AppConfig, ConfigFileKind, ConfigPaths, ProfilesConfig, RestoredSnapshot, ThemePalette,
@@ -147,14 +147,19 @@ impl ConfigReloadUiState {
 
             let banner = container(
                 row![
-                    status_dot(chrome.danger),
-                    text(err.to_string()).size(12).color(chrome.text_primary),
-                    space::horizontal(),
+                    container(
+                        row![
+                            status_dot(chrome.danger),
+                            text(err.to_string()).size(12).color(chrome.text_primary),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill),
                     controls,
                 ]
                 .spacing(10)
-                .wrap()
-                .vertical_spacing(6),
+                .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding([8, 12])
@@ -199,6 +204,15 @@ impl ConfigReloadUiState {
             Message::VaultInitializeSubmitted(self.vault_password_draft.as_str().to_string())
         };
 
+        let submit_btn = button(text(action_label).size(12))
+            .padding([5, 12])
+            .style(pill_button_style(chrome, PillTone::Primary));
+        let submit_btn = if self.vault_password_draft.trim().is_empty() {
+            submit_btn
+        } else {
+            submit_btn.on_press(submit_msg.clone())
+        };
+
         let mut items = row![
             status_dot(chrome.warning),
             text(if exists {
@@ -215,13 +229,11 @@ impl ConfigReloadUiState {
                 .padding([5, 8])
                 .style(styled_input_style(chrome))
                 .on_input(Message::VaultUnlockInputChanged)
-                .on_submit(submit_msg.clone()),
-            button(text(action_label).size(12))
-                .padding([5, 12])
-                .style(pill_button_style(chrome, PillTone::Primary))
-                .on_press(submit_msg),
+                .on_submit(submit_msg),
+            submit_btn,
         ]
-        .spacing(8);
+        .spacing(8)
+        .align_y(Alignment::Center);
 
         if let Some(err) = &self.vault_error {
             items = items.push(text(err.as_str()).size(12).color(chrome.danger));

@@ -314,19 +314,34 @@ fn schedule_login_dispatches(
     cmd_tx: &mpsc::UnboundedSender<SessionCmd>,
     dispatches: Vec<termewnal_pty::LoginScriptDispatch>,
 ) {
-    for step in dispatches {
-        if step.delay.is_zero() {
-            let _ = cmd_tx.send(SessionCmd::WriteBytes(step.bytes.to_vec()));
-        } else {
-            let tx = cmd_tx.clone();
-            let bytes = step.bytes.to_vec();
-            let delay = step.delay;
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let _ = tx.send(SessionCmd::WriteBytes(bytes));
-            });
+    if dispatches.is_empty() {
+        return;
+    }
+    let mut iter = dispatches.into_iter().peekable();
+    while let Some(next) = iter.peek() {
+        if !next.delay.is_zero() {
+            break;
+        }
+        let step = iter.next().expect("peeked login dispatch");
+        if cmd_tx.send(SessionCmd::WriteBytes(step.bytes.to_vec())).is_err() {
+            return;
         }
     }
+    let remaining: Vec<_> = iter.collect();
+    if remaining.is_empty() {
+        return;
+    }
+    let tx = cmd_tx.clone();
+    tokio::spawn(async move {
+        for step in remaining {
+            if !step.delay.is_zero() {
+                tokio::time::sleep(step.delay).await;
+            }
+            if tx.send(SessionCmd::WriteBytes(step.bytes.to_vec())).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,3 +423,53 @@ fn spawn_channel_pump(
         let _ = transport.disconnect_shared().await;
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn schedule_login_dispatches_preserves_sequential_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Deliberately give step 1 a longer delay than step 2: concurrent spawning would reorder them.
+        let step1 = LoginScriptStep {
+            expect: String::new(),
+            send: "first".to_string(),
+            is_regex: false,
+            append_newline: false,
+            delay_ms: 45,
+            secret_ref: None,
+        };
+        let step2 = LoginScriptStep {
+            expect: String::new(),
+            send: "second".to_string(),
+            is_regex: false,
+            append_newline: false,
+            delay_ms: 5,
+            secret_ref: None,
+        };
+        let mut runner = LoginScriptRunner::compile(&[step1, step2], None);
+        let dispatches = runner.advance(b"");
+        assert_eq!(dispatches.len(), 2);
+
+        schedule_login_dispatches(&tx, dispatches);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first timeout")
+            .expect("first cmd");
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second timeout")
+            .expect("second cmd");
+
+        match (first, second) {
+            (SessionCmd::WriteBytes(b1), SessionCmd::WriteBytes(b2)) => {
+                assert_eq!(b1, b"first");
+                assert_eq!(b2, b"second");
+            }
+            _ => panic!("unexpected SessionCmd variants"),
+        }
+    }
+}
+

@@ -180,21 +180,77 @@ pub fn format_net_speed(bytes_per_sec: Option<u64>) -> String {
     }
 }
 
+/// Formats `(used_kb, total_kb)` into a compact used/total string (e.g. `6.7/16G` or `512M/2.0G`).
+pub fn format_kb_pair(used_kb: Option<u64>, total_kb: Option<u64>) -> Option<String> {
+    let (used_kb, total_kb) = (used_kb?, total_kb?);
+    if total_kb == 0 {
+        return None;
+    }
+    Some(format!(
+        "{}/{}",
+        format_kb_compact(used_kb),
+        format_kb_compact(total_kb)
+    ))
+}
+
+fn format_kb_compact(kb: u64) -> String {
+    const KIB_PER_MIB: f64 = 1024.0;
+    const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
+    const KIB_PER_TIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let v = kb as f64;
+    if v < KIB_PER_MIB {
+        format!("{kb}K")
+    } else if v < KIB_PER_GIB {
+        let m = v / KIB_PER_MIB;
+        if m >= 100.0 {
+            format!("{:.0}M", m)
+        } else {
+            format!("{:.1}M", m)
+        }
+    } else if v < KIB_PER_TIB {
+        let g = v / KIB_PER_GIB;
+        if g >= 10.0 {
+            format!("{:.0}G", g)
+        } else {
+            format!("{:.1}G", g)
+        }
+    } else {
+        format!("{:.1}T", v / KIB_PER_TIB)
+    }
+}
+
 fn meter_block<'a>(
     glyph: StatGlyph,
     label: &'static str,
     percent: Option<f32>,
+    detail: Option<String>,
     fill_color: Color,
+    stale_or_connecting: bool,
     chrome: ChromePalette,
 ) -> Element<'a, Message, Theme, iced::Renderer> {
     let val = percent.unwrap_or(0.0).clamp(0.0, 100.0);
-    let active_color = if val >= 92.0 {
+    let threshold_color = if val >= 92.0 {
         chrome.danger
+    } else if val >= 75.0 {
+        chrome.warning
     } else {
         fill_color
     };
+    let active_color = if stale_or_connecting {
+        Color {
+            a: 0.55,
+            ..threshold_color
+        }
+    } else {
+        threshold_color
+    };
+    let value_color = if percent.is_some() && !stale_or_connecting {
+        chrome.text_primary
+    } else {
+        chrome.text_muted
+    };
 
-    row![
+    let mut r = row![
         ServerStatIcon::new(glyph, chrome.text_muted),
         text(label)
             .size(11.0)
@@ -208,18 +264,22 @@ fn meter_block<'a>(
             text(format_stat_percent(percent))
                 .size(11.0)
                 .font(ui_font_semibold())
-                .color(if percent.is_some() {
-                    chrome.text_primary
-                } else {
-                    chrome.text_muted
-                }),
+                .color(value_color),
         )
         .width(Length::Fixed(32.0))
         .align_x(Alignment::End),
     ]
     .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+    if let Some(detail_text) = detail {
+        r = r.push(
+            text(format!("({detail_text})"))
+                .size(10.0)
+                .font(mono_font())
+                .color(chrome.text_muted),
+        );
+    }
+    r.into()
 }
 
 /// Renders the compact live server resource stats strip (`CPU`, `RAM`, `DISK`, `NET`)
@@ -234,19 +294,44 @@ pub fn render_server_stats_bar<'a>(
 
     let cpu_pct = stats.and_then(|s| s.cpu_percent);
     let ram_pct = stats.and_then(|s| s.ram_percent);
+    let ram_detail = stats.and_then(|s| format_kb_pair(s.ram_used_kb, s.ram_total_kb));
     let disk_pct = stats.and_then(|s| s.disk_percent);
+    let disk_detail = stats.and_then(|s| format_kb_pair(s.disk_used_kb, s.disk_total_kb));
     let rx_bps = stats.and_then(|s| s.net_rx_bytes_per_sec);
     let tx_bps = stats.and_then(|s| s.net_tx_bytes_per_sec);
 
     let disk_blue = chrome.accent;
 
     let left_metrics = row![
-        meter_block(StatGlyph::Cpu, "CPU", cpu_pct, chrome.success, chrome),
+        meter_block(
+            StatGlyph::Cpu,
+            "CPU",
+            cpu_pct,
+            None,
+            chrome.success,
+            stale_or_connecting,
+            chrome,
+        ),
         vertical_divider(chrome),
-        meter_block(StatGlyph::Ram, "RAM", ram_pct, chrome.warning, chrome),
+        meter_block(
+            StatGlyph::Ram,
+            "RAM",
+            ram_pct,
+            ram_detail,
+            chrome.success,
+            stale_or_connecting,
+            chrome,
+        ),
         vertical_divider(chrome),
-        meter_block(StatGlyph::Disk, "DISK", disk_pct, disk_blue, chrome),
-        vertical_divider(chrome),
+        meter_block(
+            StatGlyph::Disk,
+            "DISK",
+            disk_pct,
+            disk_detail,
+            disk_blue,
+            stale_or_connecting,
+            chrome,
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -285,9 +370,11 @@ pub fn render_server_stats_bar<'a>(
             .color(tx_color),
     ]
     .spacing(0)
+    .width(Length::Fixed(66.0))
     .align_x(Alignment::End);
 
     let net_block = row![
+        vertical_divider(chrome),
         ServerStatIcon::new(StatGlyph::Network, chrome.text_muted),
         text("NET")
             .size(11.0)

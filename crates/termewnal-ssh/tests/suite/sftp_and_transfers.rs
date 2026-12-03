@@ -181,6 +181,15 @@ impl russh_sftp::server::Handler for TestSftpSubsystem {
         })
     }
 
+    async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        let abs = self.state.resolve_virtual(&path)?;
+        let target = fs::read_link(&abs).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Name {
+            id,
+            files: vec![SftpProtoFile::dummy(target.to_string_lossy().into_owned())],
+        })
+    }
+
     async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
         let abs = self.state.resolve_virtual(&path)?;
         let entries = fs::read_dir(&abs).map_err(|_| StatusCode::NoSuchFile)?;
@@ -1366,4 +1375,77 @@ async fn sftp_manager_text_edit_create_copy_and_recursive_rmdir() {
         .await
         .unwrap();
     assert!(!remote_root.join("nested").exists());
+}
+
+#[tokio::test]
+async fn sftp_hardening_symlink_guard_read_link_subsystem_error_and_atomic_write() {
+    assert!(!termewnal_ssh::SshError::Sftp("SFTP subsystem rejected".to_string()).is_connection_error());
+
+    let temp = TempDir::new().unwrap();
+    let remote_root = temp.path().join("remote");
+    let link_target_dir = remote_root.join("keep_dir");
+    fs::create_dir_all(&link_target_dir).unwrap();
+    fs::write(link_target_dir.join("precious.txt"), "do not delete").unwrap();
+    fs::write(remote_root.join("atomic.txt"), "initial").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("keep_dir", remote_root.join("dir_link")).unwrap();
+
+    let known_hosts = temp.path().join("known_hosts");
+    let vault = make_vault(&temp);
+    vault.set_secret("ssh/hardening_pw", "secret-pass").unwrap();
+    let srv = spawn_sftp_server(
+        remote_root.clone(),
+        ServerAuthMode::Password {
+            username: "ops".to_string(),
+            password: "secret-pass".to_string(),
+        },
+    )
+    .await;
+    record_known_host_path("127.0.0.1", srv.addr.port(), &srv.host_pubkey, &known_hosts).unwrap();
+
+    let cfg = connect_cfg(
+        srv.addr,
+        "ops",
+        SshAuthMethod::Password {
+            vault_secret_ref: Some("ssh/hardening_pw".to_string()),
+        },
+        &known_hosts,
+    );
+    let agent: Arc<dyn AgentConnector> = Arc::new(OsAgentConnector::default());
+    let primary = SshSession::connect(
+        cfg.clone(),
+        Some(vault.as_ref()),
+        TestInteraction::tofu_only(),
+        Arc::clone(&agent),
+    )
+    .await
+    .unwrap();
+    let key = ProfileTransportKey::from_connect_config(Some("prof-harden".to_string()), &cfg);
+    let endpoint = SftpEndpoint::new(key, cfg)
+        .with_vault(vault)
+        .with_agent_connector(agent)
+        .with_primary_transport(Arc::clone(primary.primary_transport()));
+
+    let sftp = SftpManager::new();
+    sftp.write_text_file(&endpoint, "/atomic.txt", "updated-atomically")
+        .await
+        .unwrap();
+    assert_eq!(
+        sftp.read_text_file(&endpoint, "/atomic.txt", 4096)
+            .await
+            .unwrap(),
+        "updated-atomically"
+    );
+    assert!(!remote_root.join("atomic.txt.termewnal.tmp").exists());
+
+    #[cfg(unix)]
+    {
+        let resolved = sftp.read_link(&endpoint, "/dir_link").await.unwrap();
+        assert_eq!(resolved, "keep_dir");
+        sftp.remove_dir_recursive(&endpoint, "/dir_link")
+            .await
+            .unwrap();
+        assert!(!remote_root.join("dir_link").exists());
+        assert!(link_target_dir.join("precious.txt").exists());
+    }
 }

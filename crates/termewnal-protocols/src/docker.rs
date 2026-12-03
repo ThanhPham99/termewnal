@@ -109,13 +109,35 @@ impl DockerDiscovery {
 
     /// Queries both `docker` and `podman`, ignoring unavailable runtimes cleanly.
     pub fn list_all_containers(&self, include_stopped: bool) -> Vec<ContainerInfo> {
+        self.list_all_containers_with_diagnostics(include_stopped).0
+    }
+
+    /// Queries both `docker` and `podman`, returning containers plus an optional diagnostic error
+    /// when every container runtime fails and no containers were discovered.
+    pub fn list_all_containers_with_diagnostics(
+        &self,
+        include_stopped: bool,
+    ) -> (Vec<ContainerInfo>, Option<String>) {
         let mut all = Vec::new();
+        let mut errors = Vec::new();
         for runtime in [DockerRuntime::Docker, DockerRuntime::Podman] {
-            if let Ok(mut items) = self.list_containers(runtime, include_stopped) {
-                all.append(&mut items);
+            match self.list_containers(runtime, include_stopped) {
+                Ok(mut items) => all.append(&mut items),
+                Err(err) => {
+                    let name = match runtime {
+                        DockerRuntime::Docker => "Docker",
+                        DockerRuntime::Podman => "Podman",
+                    };
+                    errors.push(format!("{name}: {err}"));
+                }
             }
         }
-        all
+        let diag = if all.is_empty() && !errors.is_empty() {
+            Some(errors.join("; "))
+        } else {
+            None
+        };
+        (all, diag)
     }
 }
 

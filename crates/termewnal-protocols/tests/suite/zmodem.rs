@@ -165,3 +165,161 @@ fn zmodem_peer_to_peer_transfers_multiple_files_across_fragmented_wire() {
         .any(|e| matches!(e, ZmodemEvent::Error(_))));
     let _ = (ZmodemDirection::Send, PathBuf::new());
 }
+
+#[test]
+fn zmodem_confirm_receive_gates_disk_writes_and_reject_sends_zskip() {
+    let temp = TempDir::new().unwrap();
+    let src_dir = temp.path().join("src");
+    let recv_dir = temp.path().join("recv");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&recv_dir).unwrap();
+
+    let secret_path = src_dir.join("payload.bin");
+    fs::write(&secret_path, b"CONFIRMED_ONLY").unwrap();
+
+    // 1. Decline path creates NO file on disk.
+    let mut sender = ZmodemEngine::new(&src_dir);
+    let mut receiver = ZmodemEngine::new(&recv_dir).with_confirm_receive(true);
+    let mut to_recv = sender.start_send(vec![secret_path.clone()]).unwrap().wire_output;
+    let mut to_send = Vec::new();
+    let mut declined = false;
+    for _ in 0..32 {
+        if !to_recv.is_empty() {
+            let st = receiver.feed_wire(&std::mem::take(&mut to_recv)).unwrap();
+            to_send.extend_from_slice(&st.wire_output);
+            if st
+                .events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::ReceiveOffer { .. }))
+            {
+                assert!(!recv_dir.join("payload.bin").exists());
+                let rej = receiver.reject_pending_receive();
+                to_send.extend_from_slice(&rej.wire_output);
+                declined = true;
+            }
+        }
+        if !to_send.is_empty() {
+            let st = sender.feed_wire(&std::mem::take(&mut to_send)).unwrap();
+            to_recv.extend_from_slice(&st.wire_output);
+        }
+        if to_recv.is_empty() && to_send.is_empty() {
+            break;
+        }
+    }
+    assert!(declined);
+    assert!(!recv_dir.join("payload.bin").exists());
+    assert!(!sender.is_active());
+    assert!(!receiver.is_active());
+
+    // 2. Accept path writes file only after `accept_pending_receive()`.
+    let mut sender2 = ZmodemEngine::new(&src_dir);
+    let mut receiver2 = ZmodemEngine::new(&recv_dir).with_confirm_receive(true);
+    let mut to_recv2 = sender2.start_send(vec![secret_path]).unwrap().wire_output;
+    let mut to_send2 = Vec::new();
+    let mut accepted = false;
+    for _ in 0..32 {
+        if !to_recv2.is_empty() {
+            let st = receiver2.feed_wire(&std::mem::take(&mut to_recv2)).unwrap();
+            to_send2.extend_from_slice(&st.wire_output);
+            if st
+                .events
+                .iter()
+                .any(|e| matches!(e, ZmodemEvent::ReceiveOffer { .. }))
+            {
+                assert!(!recv_dir.join("payload.bin").exists());
+                let acc = receiver2.accept_pending_receive().unwrap();
+                to_send2.extend_from_slice(&acc.wire_output);
+                accepted = true;
+            }
+        }
+        if !to_send2.is_empty() {
+            let st = sender2.feed_wire(&std::mem::take(&mut to_send2)).unwrap();
+            to_recv2.extend_from_slice(&st.wire_output);
+        }
+        if to_recv2.is_empty() && to_send2.is_empty() {
+            break;
+        }
+    }
+    assert!(accepted);
+    assert_eq!(fs::read(recv_dir.join("payload.bin")).unwrap(), b"CONFIRMED_ONLY");
+}
+
+#[test]
+fn zmodem_streaming_multi_window_and_zrpos_retransmit() {
+    let temp = TempDir::new().unwrap();
+    let send_dir = temp.path().join("send");
+    let recv_dir = temp.path().join("recv");
+    fs::create_dir_all(&send_dir).unwrap();
+    fs::create_dir_all(&recv_dir).unwrap();
+
+    // 160 KiB (> 2 x 64 KiB streaming windows).
+    let mut large = Vec::with_capacity(160 * 1024);
+    for i in 0..(160 * 1024) {
+        large.push(((i * 31 + 7) % 251) as u8);
+    }
+    let big_path = send_dir.join("large_stream.bin");
+    fs::write(&big_path, &large).unwrap();
+
+    let mut sender = ZmodemEngine::new(&send_dir);
+    let mut receiver = ZmodemEngine::new(&recv_dir);
+    let mut to_recv = sender.start_send(vec![big_path.clone()]).unwrap().wire_output;
+    let mut to_send = Vec::new();
+    let mut sender_done = false;
+    let mut recv_done = false;
+    for _ in 0..64 {
+        if !to_recv.is_empty() {
+            let st = receiver.feed_wire(&std::mem::take(&mut to_recv)).unwrap();
+            to_send.extend_from_slice(&st.wire_output);
+            if st.events.contains(&ZmodemEvent::SessionFinished) {
+                recv_done = true;
+            }
+        }
+        if !to_send.is_empty() {
+            let st = sender.feed_wire(&std::mem::take(&mut to_send)).unwrap();
+            to_recv.extend_from_slice(&st.wire_output);
+            if st.events.contains(&ZmodemEvent::SessionFinished) {
+                sender_done = true;
+            }
+        }
+        if sender_done && recv_done {
+            break;
+        }
+    }
+    assert!(sender_done && recv_done);
+    assert_eq!(fs::read(recv_dir.join("large_stream.bin")).unwrap(), large);
+
+    // Verify ZRPOS retransmission in AwaitEofAck seeks cleanly instead of failing.
+    let small_path = send_dir.join("retry.bin");
+    fs::write(&small_path, b"RETRY_DATA_123").unwrap();
+    let mut retry_sender = ZmodemEngine::new(&send_dir);
+    let _ = retry_sender.start_send(vec![small_path]).unwrap();
+    let zrinit_step = retry_sender
+        .feed_wire(
+            &ZmodemHeader::with_pos(HeaderEncoding::ZHex, termewnal_protocols::zmodem::ZRINIT, 0)
+                .encode(),
+        )
+        .unwrap();
+    assert!(!zrinit_step.wire_output.is_empty());
+    let first_tx = retry_sender
+        .feed_wire(
+            &ZmodemHeader::with_pos(HeaderEncoding::ZHex, termewnal_protocols::zmodem::ZRPOS, 0)
+                .encode(),
+        )
+        .unwrap();
+    assert!(first_tx
+        .events
+        .iter()
+        .any(|e| matches!(e, ZmodemEvent::TransferCompleted { .. })));
+    // Peer requests retransmit from offset 6 while sender is in AwaitEofAck!
+    let retx = retry_sender
+        .feed_wire(
+            &ZmodemHeader::with_pos(HeaderEncoding::ZHex, termewnal_protocols::zmodem::ZRPOS, 6)
+                .encode(),
+        )
+        .unwrap();
+    assert!(retx
+        .events
+        .iter()
+        .any(|e| matches!(e, ZmodemEvent::TransferCompleted { .. })));
+    assert!(!retx.wire_output.is_empty());
+}

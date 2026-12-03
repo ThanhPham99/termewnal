@@ -583,6 +583,27 @@ async fn slice6_recursive_folder_drop_and_sftp_dir_download_preserve_permissions
         session_id: sid,
         path: local_src.clone(),
     });
+    assert!(state.sftp_drawer().plus.transfers_panel_open);
+    let slot_up = state.ssh_session(sid).unwrap();
+    let up_endpoint = termewnal_ssh::SftpEndpoint::new(
+        termewnal_ssh::ProfileTransportKey::from_connect_config(
+            None,
+            &slot_up.spec().connect_config,
+        ),
+        slot_up.spec().connect_config.clone(),
+    )
+    .with_vault(Arc::clone(state.vault()) as Arc<dyn termewnal_core::vault::SecretStore>)
+    .with_primary_transport(Arc::clone(
+        slot_up.ssh_session().unwrap().primary_transport(),
+    ));
+    let up_summary = state
+        .transfer_queue()
+        .enqueue_upload_path(up_endpoint, local_src.clone(), "/bundle_dir".to_string())
+        .unwrap();
+    let _ = state.update(Message::SftpSessionDirEnqueueResult {
+        session_id: sid,
+        result: Ok(up_summary),
+    });
 
     assert!(state.transfer_queue().wait_until_idle(Duration::from_secs(10)).await);
     let _ = state.update(Message::TransferQueueUpdated(
@@ -749,6 +770,33 @@ async fn slice6_conflict_dialog_renders_and_resolves_rename_skip_and_apply_to_al
     );
     assert_eq!(fs::read(remote_root.join("b.txt")).unwrap(), b"existing-b.txt");
     assert_eq!(fs::read(remote_root.join("c.txt")).unwrap(), b"existing-c.txt");
+
+    // Verify EscapePressed skips an active conflict cleanly.
+    fs::write(remote_root.join("d.txt"), "existing-d.txt").unwrap();
+    fs::write(uploads.join("d.txt"), "incoming-d.txt").unwrap();
+    let _ = state.update(Message::ResolveTransferConflict {
+        transfer_id: second.transfer_id,
+        resolution: ConflictResolution::Skip,
+        apply_to_all: false,
+    });
+    let _ = state.update(Message::SftpSessionFileDropped {
+        session_id: sid,
+        path: uploads.join("d.txt"),
+    });
+    assert!(state.transfer_queue().wait_until_idle(Duration::from_secs(10)).await);
+    let _ = state.update(Message::TransferQueueUpdated(
+        state.transfer_queue().snapshot(),
+    ));
+    let _ = state.update(Message::TransferConflictApplyToAllToggled(false));
+    if let Some(d_conflict) = state.sftp_drawer().active_conflict() {
+        assert_eq!(d_conflict.file_name, "d.txt");
+        let _ = state.update(Message::EscapePressed);
+        assert!(state.transfer_queue().wait_until_idle(Duration::from_secs(10)).await);
+        let _ = state.update(Message::TransferQueueUpdated(
+            state.transfer_queue().snapshot(),
+        ));
+    }
+    assert_eq!(fs::read(remote_root.join("d.txt")).unwrap(), b"existing-d.txt");
 }
 
 #[tokio::test]

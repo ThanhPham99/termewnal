@@ -535,6 +535,27 @@ impl Widget<Message, Theme, iced::Renderer> for BorderlessResizeFrame<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let is_left_press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        );
+        if self.enabled
+            && is_left_press
+            && let Some(pos) = cursor.position()
+            && pos.y > layout.bounds().y + crate::ui_theme::TAB_BAR_HEIGHT
+            && let Some(dir) = Self::resolve_resize_press(
+                self.enabled,
+                false,
+                true,
+                layout.bounds(),
+                Some(pos),
+            )
+        {
+            shell.publish(Message::WindowEdgeResize(self.window_id, dir));
+            shell.capture_event();
+            return;
+        }
+
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -546,10 +567,6 @@ impl Widget<Message, Theme, iced::Renderer> for BorderlessResizeFrame<'_> {
             viewport,
         );
 
-        let is_left_press = matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-        );
         if let Some(dir) = Self::resolve_resize_press(
             self.enabled,
             shell.is_event_captured(),
@@ -570,6 +587,15 @@ impl Widget<Message, Theme, iced::Renderer> for BorderlessResizeFrame<'_> {
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
+        if self.enabled
+            && let Some(pos) = cursor.position()
+            && pos.y > layout.bounds().y + crate::ui_theme::TAB_BAR_HEIGHT
+            && layout.bounds().contains(pos)
+            && let Some(dir) = Self::edge_direction(layout.bounds(), pos)
+        {
+            return resize_cursor_for_direction(dir);
+        }
+
         let child_cursor = self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
@@ -585,20 +611,7 @@ impl Widget<Message, Theme, iced::Renderer> for BorderlessResizeFrame<'_> {
             && layout.bounds().contains(pos)
             && let Some(dir) = Self::edge_direction(layout.bounds(), pos)
         {
-            return match dir {
-                window::Direction::North | window::Direction::South => {
-                    mouse::Interaction::ResizingVertically
-                }
-                window::Direction::East | window::Direction::West => {
-                    mouse::Interaction::ResizingHorizontally
-                }
-                window::Direction::NorthWest | window::Direction::SouthEast => {
-                    mouse::Interaction::ResizingDiagonallyDown
-                }
-                window::Direction::NorthEast | window::Direction::SouthWest => {
-                    mouse::Interaction::ResizingDiagonallyUp
-                }
-            };
+            return resize_cursor_for_direction(dir);
         }
 
         child_cursor
@@ -640,6 +653,23 @@ impl Widget<Message, Theme, iced::Renderer> for BorderlessResizeFrame<'_> {
             viewport,
             translation,
         )
+    }
+}
+
+fn resize_cursor_for_direction(dir: window::Direction) -> mouse::Interaction {
+    match dir {
+        window::Direction::North | window::Direction::South => {
+            mouse::Interaction::ResizingVertically
+        }
+        window::Direction::East | window::Direction::West => {
+            mouse::Interaction::ResizingHorizontally
+        }
+        window::Direction::NorthWest | window::Direction::SouthEast => {
+            mouse::Interaction::ResizingDiagonallyDown
+        }
+        window::Direction::NorthEast | window::Direction::SouthWest => {
+            mouse::Interaction::ResizingDiagonallyUp
+        }
     }
 }
 

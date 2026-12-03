@@ -544,6 +544,11 @@ pub struct TrayMenuItem {
 /// Backend boundary pushing [`TrayStateSnapshot`] updates to desktop tray hosts.
 pub trait SystemTrayAdapter: Send + Sync {
     fn update_state(&self, snapshot: TrayStateSnapshot);
+
+    /// Returns `true` when this backend displays a real OS tray icon capable of restoring hidden windows.
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 /// No-op tray backend used when tray is disabled or in minimal test boots.
@@ -552,6 +557,10 @@ pub struct NullSystemTray;
 
 impl SystemTrayAdapter for NullSystemTray {
     fn update_state(&self, _snapshot: TrayStateSnapshot) {}
+
+    fn is_active(&self) -> bool {
+        false
+    }
 }
 
 /// Test double recording every [`TrayStateSnapshot`] published by `AppState`.

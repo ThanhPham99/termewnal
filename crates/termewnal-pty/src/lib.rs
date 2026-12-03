@@ -16,9 +16,10 @@ pub use alacritty_terminal::vte::ansi::{Color as TermColor, CursorShape, NamedCo
 pub use buffer::{OutputInterceptor, TerminalBuffer, snapshot_from_term};
 pub use ergonomics::{
     CompiledHighlightRule, DetectedLink, DetectedLinkKind, DetectedUrl, GridCoord, GridSearchMatch,
-    HighlightStyle, PtyMouseButton, PtyMouseEventKind, UrlSpan, compile_highlight_rules,
-    compute_highlight_grid, detect_links_in_snapshot, detect_urls_in_snapshot, encode_mouse_event,
-    link_at_cell, shell_escape_path, shell_escape_paths, url_at_cell,
+    HighlightStyle, PtyMouseButton, PtyMouseEventKind, SearchOptions, UrlSpan,
+    compile_highlight_rules, compute_highlight_grid, detect_links_in_snapshot,
+    detect_urls_in_snapshot, encode_mouse_event, link_at_cell, shell_escape_path,
+    shell_escape_paths, url_at_cell,
 };
 pub use error::PtyError;
 pub use logging::{SessionLogger, default_session_log_path};

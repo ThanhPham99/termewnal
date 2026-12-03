@@ -458,3 +458,36 @@ fn slice3_config_watcher_detects_atomic_and_direct_external_edits_in_config_dir(
         assert!(saw_profiles, "expected ConfigWatcher to detect direct write to profiles.toml");
     });
 }
+
+#[test]
+fn encrypted_vault_change_master_password_rotates_key_and_preserves_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = EncryptedVault::open(dir.path().join("vault.json"));
+    vault.initialize("old-pass").unwrap();
+    vault.set_secret("ssh-prod", "super-secret-value").unwrap();
+
+    let wrong = vault.change_master_password("wrong-pass", "new-pass");
+    assert!(matches!(wrong, Err(VaultError::InvalidMasterPassword)));
+
+    vault.change_master_password("old-pass", "new-pass").unwrap();
+    vault.lock();
+
+    assert!(matches!(
+        vault.unlock("old-pass"),
+        Err(VaultError::InvalidMasterPassword)
+    ));
+    vault.unlock("new-pass").unwrap();
+    assert_eq!(
+        vault.get_secret("ssh-prod").unwrap().as_ref().map(|s| s.as_str()),
+        Some("super-secret-value")
+    );
+
+    // Verify rotation persisted to disk cleanly.
+    let reopened = EncryptedVault::open(dir.path().join("vault.json"));
+    reopened.unlock("new-pass").unwrap();
+    assert_eq!(
+        reopened.get_secret("ssh-prod").unwrap().as_ref().map(|s| s.as_str()),
+        Some("super-secret-value")
+    );
+}
+

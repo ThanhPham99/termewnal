@@ -17,9 +17,11 @@ pub mod tunnel;
 pub mod x11;
 
 pub use auth::{
-    AgentConnector, AuthOutcome, BoxFuture, BoxedAgentClient, HostKeyDecision, HostKeyPrompt,
-    InteractivePromptItem, KeyboardInteractiveChallenge, OsAgentConnector,
-    RejectAllInteractionHandler, SshInteractionHandler, authenticate_session,
+    AgentConnector, AuthOutcome, AuthPromptSubmission, BoxFuture, BoxedAgentClient,
+    HostKeyDecision, HostKeyPrompt, InteractivePromptItem, KeyboardInteractiveChallenge,
+    MAX_INTERACTIVE_AUTH_ATTEMPTS, OsAgentConnector, PassphrasePromptRequest,
+    PasswordPromptRequest, RejectAllInteractionHandler, RememberedCredentialKind,
+    SshInteractionHandler, authenticate_session, authenticate_session_with_options,
 };
 pub use client::{
     ForwardedTcpIpRequest, RemoteForwardRegistration, SshClientHandler, SshConnectConfig,

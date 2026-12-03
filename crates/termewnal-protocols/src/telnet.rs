@@ -400,7 +400,7 @@ struct TelnetWriteSink {
 
 impl io::Write for TelnetWriteSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = self.tx.send(TelnetCmd::WriteRaw(buf.to_vec()));
+        let _ = self.tx.send(TelnetCmd::WriteUser(buf.to_vec()));
         Ok(buf.len())
     }
 
@@ -421,6 +421,15 @@ pub struct TelnetSession {
 impl TelnetSession {
     /// Connects asynchronously to `config.host:config.port` and renders into `buffer`.
     pub fn connect_on_buffer(config: TelnetConnectConfig, buffer: Arc<TerminalBuffer>) -> Self {
+        Self::connect_on_buffer_with_vault(config, buffer, None)
+    }
+
+    /// Connects asynchronously to `config.host:config.port`, expanding Vault secrets in `login_scripts`.
+    pub fn connect_on_buffer_with_vault(
+        config: TelnetConnectConfig,
+        buffer: Arc<TerminalBuffer>,
+        secret_store: Option<&dyn termewnal_core::SecretStore>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ProtocolStatus::Connecting);
         let (naws_tx, naws_rx) = watch::channel(false);
@@ -429,7 +438,7 @@ impl TelnetSession {
             tx: cmd_tx.clone(),
         })));
 
-        let login_runner = LoginScriptRunner::compile(&config.login_scripts, None);
+        let login_runner = LoginScriptRunner::compile(&config.login_scripts, secret_store);
         let opts = TelnetOptionState::new(config.term_name.clone(), config.cols, config.rows);
 
         let actor = TelnetActor {
@@ -496,6 +505,7 @@ impl TelnetSession {
     }
 
     pub fn disconnect(&self) {
+        self.buffer.set_write_sink(None);
         let _ = self.cmd_tx.send(TelnetCmd::Disconnect);
     }
 }
@@ -689,7 +699,6 @@ impl TelnetActor {
             }
         }
 
-        self.buffer.set_write_sink(None);
         let _ = self.status_tx.send(ProtocolStatus::Disconnected);
     }
 
@@ -794,3 +803,70 @@ fn schedule_telnet_dispatches(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termewnal_core::{InMemorySecretStore, LoginScriptStep, SecretStore};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_on_buffer_with_vault_expands_secret_ref() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(b"Password: ").await;
+            let mut buf = [0_u8; 256];
+            let mut collected = Vec::new();
+            for _ in 0..8 {
+                match tokio::time::timeout(Duration::from_millis(250), sock.read(&mut buf)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        collected.extend_from_slice(&buf[..n]);
+                        if collected
+                            .windows(b"top-secret-pw\r".len())
+                            .any(|w| w == b"top-secret-pw\r")
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                }
+            }
+            collected
+        });
+
+        let vault = InMemorySecretStore::new();
+        vault
+            .set_secret("telnet/router-pass", "top-secret-pw")
+            .unwrap();
+
+        let cfg = TelnetConnectConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            login_scripts: vec![LoginScriptStep {
+                expect: "Password:".to_string(),
+                send: "fallback".to_string(),
+                is_regex: false,
+                append_newline: true,
+                delay_ms: 0,
+                secret_ref: Some("telnet/router-pass".to_string()),
+            }],
+            ..TelnetConnectConfig::default()
+        };
+        let buffer = Arc::new(TerminalBuffer::new(80, 24, 1000));
+        let _session = TelnetSession::connect_on_buffer_with_vault(cfg, buffer, Some(&vault));
+
+        let received = server.await.unwrap();
+        assert!(
+            received
+                .windows(b"top-secret-pw\r".len())
+                .any(|w| w == b"top-secret-pw\r"),
+            "expected expanded vault secret in telnet stream, got {received:?}"
+        );
+    }
+}
+

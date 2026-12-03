@@ -60,6 +60,8 @@ pub async fn dial_via_proxy(
             SshProxyKind::Socks5 => {
                 dial_socks5(
                     &mut stream,
+                    proxy_host,
+                    proxy.port,
                     target_host,
                     target_port,
                     proxy_user,
@@ -70,6 +72,8 @@ pub async fn dial_via_proxy(
             SshProxyKind::HttpConnect => {
                 dial_http_connect(
                     &mut stream,
+                    proxy_host,
+                    proxy.port,
                     target_host,
                     target_port,
                     proxy_user,
@@ -99,6 +103,8 @@ pub async fn dial_via_proxy(
 
 async fn dial_socks5(
     stream: &mut TcpStream,
+    proxy_host: &str,
+    proxy_port: u16,
     target_host: &str,
     target_port: u16,
     proxy_user: Option<&str>,
@@ -173,15 +179,19 @@ async fn dial_socks5(
                 .await
                 .map_err(|e| conn_err(format!("SOCKS5 auth reply failed: {e}")))?;
             if auth_reply[0] != 0x01 || auth_reply[1] != 0x00 {
-                return Err(conn_err(
-                    "SOCKS5 proxy rejected username/password authentication".to_string(),
-                ));
+                return Err(SshError::ProxyAuthFailed {
+                    proxy_host: proxy_host.to_string(),
+                    proxy_port,
+                    reason: "SOCKS5 proxy rejected username/password authentication".to_string(),
+                });
             }
         }
         0xFF => {
-            return Err(conn_err(
-                "SOCKS5 proxy rejected all offered authentication methods".to_string(),
-            ));
+            return Err(SshError::ProxyAuthFailed {
+                proxy_host: proxy_host.to_string(),
+                proxy_port,
+                reason: "SOCKS5 proxy rejected all offered authentication methods".to_string(),
+            });
         }
         other => {
             return Err(conn_err(format!(
@@ -289,6 +299,8 @@ async fn dial_socks5(
 
 async fn dial_http_connect(
     stream: &mut TcpStream,
+    proxy_host: &str,
+    proxy_port: u16,
     target_host: &str,
     target_port: u16,
     proxy_user: Option<&str>,
@@ -380,6 +392,13 @@ async fn dial_http_connect(
         .next()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
+    if http_ver.starts_with("HTTP/") && code == 407 {
+        return Err(SshError::ProxyAuthFailed {
+            proxy_host: proxy_host.to_string(),
+            proxy_port,
+            reason: format!("HTTP proxy CONNECT failed: {status_line}"),
+        });
+    }
     if !http_ver.starts_with("HTTP/") || !(200..300).contains(&code) {
         return Err(conn_err(format!(
             "HTTP proxy CONNECT failed: {status_line}"

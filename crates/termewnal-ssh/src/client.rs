@@ -15,10 +15,11 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
-use crate::auth::{AgentConnector, SshInteractionHandler, authenticate_session};
+use crate::auth::{AgentConnector, SshInteractionHandler, authenticate_session_with_options};
 use crate::error::SshError;
 use crate::known_hosts::{
-    KnownHostStatus, default_known_hosts_path, record_known_host_path, verify_known_host_path,
+    KnownHostStatus, default_known_hosts_path, record_known_host_path,
+    recorded_algorithms_for_host, verify_known_host_path,
 };
 use crate::proxy_cmd::ProxyCommandStream;
 use crate::proxy_jump::{
@@ -44,6 +45,7 @@ pub struct SshConnectConfig {
     pub forward_agent: bool,
     pub forward_x11: bool,
     pub x11_display: Option<String>,
+    pub auth_fallback_to_interactive: bool,
     pub login_scripts: Vec<LoginScriptStep>,
     pub nodelay: bool,
     pub term_name: String,
@@ -66,6 +68,7 @@ impl Default for SshConnectConfig {
             forward_agent: false,
             forward_x11: false,
             x11_display: None,
+            auth_fallback_to_interactive: false,
             login_scripts: Vec::new(),
             nodelay: true,
             term_name: "xterm-256color".to_string(),
@@ -130,6 +133,7 @@ impl SshConnectConfig {
                     forward_agent: *forward_agent,
                     forward_x11: *forward_x11,
                     x11_display: None,
+                    auth_fallback_to_interactive: false,
                     login_scripts: login_scripts.clone(),
                     nodelay: true,
                     term_name: "xterm-256color".to_string(),
@@ -397,6 +401,11 @@ impl client::Handler for SshClientHandler {
                 key_type,
                 fingerprint_sha256,
             } => {
+                let existing_other_algorithms: Vec<String> =
+                    recorded_algorithms_for_host(&self.known_hosts_path, &host, port)
+                        .into_iter()
+                        .filter(|alg| alg != &key_type)
+                        .collect();
                 let decision = self
                     .interaction
                     .verify_unknown_host(crate::auth::HostKeyPrompt {
@@ -404,6 +413,7 @@ impl client::Handler for SshClientHandler {
                         port,
                         key_type,
                         fingerprint_sha256: fingerprint_sha256.clone(),
+                        existing_other_algorithms,
                     })
                     .await;
 
@@ -901,7 +911,7 @@ impl SshTransport {
         let connect_and_auth = async move {
             let mut handle = client::connect_stream(russh_cfg, stream, handler).await?;
 
-            let auth_res = authenticate_session(
+            let auth_res = authenticate_session_with_options(
                 &mut handle,
                 &config.host,
                 &config.username,
@@ -909,6 +919,7 @@ impl SshTransport {
                 vault,
                 interaction.as_ref(),
                 agent_connector.as_ref(),
+                config.auth_fallback_to_interactive,
             )
             .await;
 

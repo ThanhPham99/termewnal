@@ -26,8 +26,9 @@ use termewnal_core::{
     LayoutSplitNode,
     LoginScriptStep, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, NewlineMode, OpenSshHost, Profile,
     ProfileTarget, ProfilesConfig, QuickCommand, QuickCommandsConfig, RightClickAction,
-    SecretStore, SerialInputMode, SerialOutputMode, SessionDescriptor, SftpState, SshAuthMethod,
+    SecretStore, SerialFlowControl, SerialInputMode, SerialOutputMode, SerialParity, SessionDescriptor, SftpState, SshAuthMethod,
     SshProxyConfig, SyncProviderKind, TabBarPosition, TabLayout, TerminalConfig, ThemePalette,
+    QuakeEdge,
     TomlReloadError, TransferConflictPolicy, TunnelDirection, TunnelRule, VaultBackend,
     VaultSession, WindowLayout, WorkspaceLayout, WorkspaceTemplate, WorkspacesConfig,
     ensure_config_files, import_tabby_config_file_into_profiles, load_layout, load_quick_commands,
@@ -36,10 +37,10 @@ use termewnal_core::{
     save_sftp_state, save_workspaces,
 };
 use termewnal_protocols::{
-    CommandOutputRunner, ContainerExecConfig, DockerDiscovery, OsCommandRunner, OsSerialPortOpener,
-    ProtocolStatus, SerialConnectConfig, SerialPortInfo, SerialPortOpener, SerialSession,
-    TelnetConnectConfig, TelnetSession, ZmodemDirection, ZmodemEngine, ZmodemEvent,
-    build_exec_shell_spec, list_available_serial_ports,
+    CommandOutputRunner, ContainerExecConfig, ContainerInfo, DockerDiscovery, OsCommandRunner,
+    OsSerialPortOpener, ProtocolStatus, SerialConnectConfig, SerialPortInfo, SerialPortOpener,
+    SerialSession, TelnetConnectConfig, TelnetSession, ZmodemDirection, ZmodemEngine, ZmodemEvent,
+    abort_sequence, build_exec_shell_spec, list_available_serial_ports,
 };
 use termewnal_pty::{
     CompiledHighlightRule, GridSearchMatch, PtyEvent, PtySession, PtySpawnConfig, Scroll,
@@ -48,13 +49,13 @@ use termewnal_pty::{
 };
 use termewnal_ssh::{
     ConflictResolution, ConnectionSupervisor, DirectoryTransferSummary, JumpHopSpec,
-    OsAgentConnector, ProfileTransportKey, RejectAllInteractionHandler, RemoteListing,
-    ServerStatsCollector, ServerStatsSnapshot, SftpEndpoint, SftpManager, SftpTransportStatus,
-    SshConnectConfig, SshSession, SshTransport, StandaloneTransportSpec, SupervisorConfig,
-    TransferId, TransferNotice, TransferQueue, TransferQueueConfig, TransferQueueSnapshot,
-    TransferReconnectState, TransferSnapshot, TransferStatus, TransportStatus, TunnelManager,
-    TunnelManagerSnapshot, join_remote_path, parent_remote_path, resolve_proxy_jump_hops,
-    validate_remote_entry_name,
+    OsAgentConnector, ProfileTransportKey, RememberedCredentialKind, RemoteEntryKind,
+    RemoteListing, ServerStatsCollector, ServerStatsSnapshot, SftpEndpoint, SftpManager,
+    SftpTransportStatus, SshConnectConfig, SshSession, SshTransport, StandaloneTransportSpec,
+    SupervisorConfig, TransferId, TransferNotice, TransferQueue, TransferQueueConfig,
+    TransferQueueSnapshot, TransferReconnectState, TransferSnapshot, TransferStatus,
+    TransportStatus, TunnelManager, TunnelManagerSnapshot, join_remote_path, parent_remote_path,
+    resolve_proxy_jump_hops, validate_remote_entry_name,
 };
 use tokio::sync::mpsc;
 use tracing::{error, warn};
@@ -66,7 +67,7 @@ use crate::close_guard::{
 };
 use crate::command_palette::{
     CommandPaletteMode, CommandPaletteState, PaletteAction, PaletteItem, PaletteSessionEntry,
-    QuickConnectTarget, command_palette_input_id, quick_connect_input_id,
+    QuickConnectTarget, command_palette_input_id, command_palette_list_id, quick_connect_input_id,
     render_command_palette_responsive,
 };
 use crate::config_reload_ui::ConfigReloadUiState;
@@ -107,7 +108,8 @@ use crate::sftp_drawer::{
 use crate::sftp_plus::{
     FileBrowserEntry, SftpClipboard, SftpClipboardOp, SftpContextActionKind, SftpModalState,
     SftpSortColumn, WatchedRemoteFile, format_octal_mode, render_sftp_context_menu_overlay,
-    render_sftp_panel, render_sftp_plus_modal, visible_remote_entries,
+    render_sftp_panel_with_drop_hover, render_sftp_plus_modal, sftp_file_list_id,
+    sftp_open_with_list_id, sftp_remote_path_input_id, visible_remote_entries,
 };
 use crate::sidebar::{
     ActiveTunnelEntry, SidebarDock, SidebarFilterScope, SidebarSection, SidebarSessionEntry,
@@ -117,7 +119,10 @@ use crate::sidebar::{
 use crate::split_view::{
     CapturedEventGate, PaneFrame, RemoteEditorShortcut, ShortcutInterceptor, SplitView,
 };
-use crate::ssh_ui::{SshTargetSpec, SshUiEvent, SshUiState, connect_ssh_task};
+use crate::ssh_ui::{
+    STANDALONE_TUNNEL_PROMPT_SESSION_ID, SshTargetSpec, SshUiEvent, SshUiState, connect_ssh_task,
+    standalone_tunnel_interaction_handler,
+};
 use crate::status_bar::{
     RecoveryNoticeKind, SessionKindLabel, SessionStatusHook, StatusBarAction, StatusBarSnapshot,
     StatusBarState, StatusRecoveryNotice, TransferSummaryHook, TunnelSummaryHook,
@@ -127,8 +132,8 @@ use crate::tabby_import_ui::{TabbyImportUiState, tabby_import_path_input_id};
 use crate::terminal_ergonomics::{
     FileDropAction, PendingPaste, SearchBarState, classify_file_drop, cursor_style_to_shape,
     format_paste_bytes, iced_theme_with_overrides, is_multiline_paste, open_url_with_system,
-    paste_confirm_modal_view_responsive, read_clipboard_via_arboard, search_bar_view_responsive,
-    search_input_id,
+    paste_confirm_modal_view_responsive, read_clipboard_via_arboard,
+    search_bar_view_responsive_with_offset, search_input_id,
 };
 use crate::terminal_widget::{TerminalViewOptions, TerminalViewport};
 use crate::tunnel_ui::{
@@ -136,15 +141,16 @@ use crate::tunnel_ui::{
     build_active_tunnel_entries, tunnel_name_input_id,
 };
 use crate::ui_theme::{
-    ChromePalette, FONT_BODY, FONT_META, FONT_SUBHEAD, TAB_BAR_HEIGHT, ViewportTier, badge_pill,
-    clamp_sidebar_width, hairline_h, hairline_v, keycap_pill, list_row_button_style, mono_font,
-    status_dot, styled_input_style, tab_bar_button_style, tab_bar_close_button_style,
-    tab_button_style, tab_container_style_tinted, tabby_scrollable_style, ui_font,
-    ui_font_medium, ui_font_semibold,
+    ChromePalette, FONT_BODY, FONT_META, FONT_SUBHEAD, PillTone, TAB_BAR_HEIGHT, ViewportTier,
+    badge_pill, chrome_tooltip, clamp_sidebar_width, hairline_h, hairline_v, keycap_pill,
+    list_row_button_style, mono_font, pill_button_style, status_dot, styled_input_style,
+    tab_bar_button_style,
+    tab_bar_close_button_style, tab_button_style, tab_container_style_tinted, tabby_scrollable_style,
+    ui_font, ui_font_medium, ui_font_semibold,
 };
 use crate::v2_modals::{
     ProtocolLauncherState, ProtocolLauncherTab, QuickCommandsUiState, WorkspacesUiState,
-    ZmodemSendUiState,
+    ZmodemSendUiState, render_zmodem_receive_offer_modal,
 };
 use crate::window_chrome::{
     BorderlessResizeFrame, TitleBarDragZone, WindowControlGlyph, WindowControlIcon,
@@ -340,6 +346,7 @@ pub struct SshSessionSlot {
     server_stats: Option<ServerStatsSnapshot>,
     server_stats_unsupported: bool,
     mitm_blocked: bool,
+    waiting_for_vault_unlock: bool,
 }
 
 impl std::fmt::Debug for SshSessionSlot {
@@ -901,6 +908,23 @@ impl SessionEntry {
 }
 
 /// Top-level Elm messages driving `AppState`.
+/// Non-shortcut navigation keys routed selectively to active Open With or SFTP+ focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowNavKey {
+    ArrowUp,
+    ArrowDown,
+    Enter,
+    Backspace,
+}
+
+/// Batch operation applied to all matching transfers in the active SFTP+ drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkTransferAction {
+    PauseAll,
+    ResumeAll,
+    RetryFailed,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
@@ -931,8 +955,13 @@ pub enum Message {
     OpenSearch,
     CloseSearch,
     SearchQueryChanged(String),
+    SearchToggleCaseSensitive,
+    SearchToggleRegex,
+    SearchSubmit,
+    SearchModifiersShift(bool),
     SearchNext,
     SearchPrev,
+    SearchRefreshTick,
     EscapePressed,
     TerminalFocused,
     ScrollViewport {
@@ -1045,6 +1074,7 @@ pub enum Message {
     SetSidebarFilterScope(SidebarFilterScope),
     SidebarFilterChanged(String),
     SidebarToggleTagFilter(String),
+    SidebarClearFilters,
     SidebarToggleGroup(String),
     SidebarToggleSection(SidebarSection),
     SidebarProfileClicked(String),
@@ -1084,9 +1114,15 @@ pub enum Message {
         index: usize,
         value: String,
     },
+    SshAuthRememberToggled {
+        session_id: SessionId,
+        remember: bool,
+    },
     SubmitSshAuthPrompt(SessionId),
     CancelSshAuthPrompt(SessionId),
     DismissMitmAlert(SessionId),
+    ResetMitmBlock(SessionId),
+    CopyClipboardText(String),
     OpenCommandPalette,
     OpenQuickConnectPalette,
     CloseCommandPalette,
@@ -1124,6 +1160,8 @@ pub enum Message {
     SftpSessionToggleTransfersPanel(SessionId),
     SftpShortcut(SftpContextActionKind),
     SftpSessionPathInputChanged(SessionId, String),
+    SftpSessionBeginEditPath(SessionId),
+    SftpSessionCancelEditPath(SessionId),
     SftpSessionNavigateSubmitted(SessionId),
     SftpSessionNavigateTo {
         session_id: SessionId,
@@ -1154,6 +1192,16 @@ pub enum Message {
         path: String,
         ctrl_held: bool,
     },
+    SftpSessionShiftClickEntry {
+        session_id: SessionId,
+        path: String,
+    },
+    SftpSessionStepSelection {
+        session_id: SessionId,
+        delta: isize,
+    },
+    SftpSessionActivateSelected(SessionId),
+    WindowNavKeyPressed(WindowNavKey),
     SftpSessionOpenContextMenu {
         session_id: SessionId,
         target_path: Option<String>,
@@ -1182,6 +1230,8 @@ pub enum Message {
     },
     SftpOpenWithSearchChanged(String),
     SftpOpenWithSelectApp(PathBuf),
+    SftpOpenWithSelectNext,
+    SftpOpenWithSelectPrev,
     SftpOpenWithConfirm,
     SftpOpenWithBrowseCustom,
     SftpSessionOpenWithDirEnqueued {
@@ -1210,6 +1260,19 @@ pub enum Message {
     },
     SftpDismissContextMenu,
     SftpContextAction(SftpContextActionKind),
+    SftpConfirmDelete(SessionId),
+    SftpDismissTransferNotice(SessionId),
+    SftpSymlinkStatResult {
+        session_id: SessionId,
+        path: String,
+        is_dir: bool,
+    },
+    SftpPropertiesReadLinkResult {
+        session_id: SessionId,
+        path: String,
+        target: Option<String>,
+    },
+    SftpOpenWithWatchedHashes(Vec<(SessionId, u64, Option<u64>)>),
     SftpDismissModal(Option<SessionId>),
     SftpModalNameChanged(String),
     SftpModalConfirmCreateOrRename,
@@ -1227,6 +1290,8 @@ pub enum Message {
     },
     SftpModalCancelUnsaved,
     SftpModalSaveFile,
+    SftpModalDownloadCurrentFile(SessionId),
+    SftpModalOpenWithCurrentFile(SessionId),
     SftpModalReloadFile,
     SftpModalSwitchToEdit,
     SftpModalToggleWordWrap,
@@ -1287,6 +1352,9 @@ pub enum Message {
     ResumeTransfer(TransferId),
     CancelTransfer(TransferId),
     RetryTransfer(TransferId),
+    PauseAllTransfers,
+    ResumeAllTransfers,
+    RetryFailedTransfers,
     ClearFinishedTransfers,
     OpenTunnelCreateModal,
     OpenEditTunnelModal(String),
@@ -1307,6 +1375,11 @@ pub enum Message {
     TunnelFormStandaloneToggled(bool),
     TunnelFormHoldGraceChanged(String),
     SubmitTunnelCreate,
+    StartTunnelAfterTeardown {
+        rule: TunnelRule,
+        profile_id: Option<String>,
+        session_id: Option<SessionId>,
+    },
     TunnelPublicBindConfirm,
     TunnelPublicBindCancel,
     ToggleTunnel(String),
@@ -1331,8 +1404,14 @@ pub enum Message {
     SettingsConflictPolicySelected(TransferConflictPolicy),
     SettingsFollowSymlinksToggled(bool),
     SettingsVaultBackendSelected(VaultBackend),
+    SettingsVaultUnlockInputChanged(String),
+    SettingsVaultUnlockSubmit,
+    SettingsVaultRotateCurrentChanged(String),
+    SettingsVaultRotateNewChanged(String),
+    SettingsVaultRotateSubmit,
     SettingsAutoLockChanged(String),
     SettingsSave,
+    DismissLastError,
     OpenNewProfileModal,
     OpenEditProfileModal(String),
     CloseProfileEditor,
@@ -1342,6 +1421,7 @@ pub enum Message {
     ProfileFormGroupChanged(String),
     ProfileFormTagsChanged(String),
     ProfileFormLocalShellChanged(String),
+    ProfileFormLocalArgsChanged(String),
     ProfileFormLocalDirChanged(String),
     ProfileFormHostChanged(String),
     ProfileFormPortChanged(String),
@@ -1374,6 +1454,8 @@ pub enum Message {
     ProfileFormAutoMuxToggled(bool),
     ProfileFormMuxCommandChanged(String),
     ProfileSave,
+    ProfileRequestDelete(String),
+    ProfileCancelDelete,
     ProfileDelete(String),
     TabRenameDraftChanged(String),
     SubmitTabRename,
@@ -1471,6 +1553,12 @@ pub enum Message {
     SettingsFlexTabsToggled(bool),
     SettingsTrayEnabledToggled(bool),
     SettingsMinimizeToTrayToggled(bool),
+    SettingsTrayNotificationsToggled(bool),
+    SettingsQuakeEnabledToggled(bool),
+    SettingsQuakeEdgeSelected(QuakeEdge),
+    SettingsQuakeSizeChanged(String),
+    SettingsQuakeHotkeyChanged(String),
+    SettingsQuakeHideOnBlurToggled(bool),
     SettingsThemeOverrideChanged {
         field: ThemeOverrideField,
         value: String,
@@ -1494,6 +1582,8 @@ pub enum Message {
     },
     SettingsBeginShortcutCapture(KeyAction),
     SettingsResetKeybinding(KeyAction),
+    SettingsRequestResetAllKeybindings,
+    SettingsCancelResetAllKeybindings,
     SettingsResetAllKeybindings,
     SettingsHighlightNameChanged(String),
     SettingsHighlightPatternChanged(String),
@@ -1512,16 +1602,28 @@ pub enum Message {
     ProfileFormScriptExpectChanged(String),
     ProfileFormScriptSendChanged(String),
     ProfileFormScriptRegexToggled(bool),
+    ProfileFormScriptDelayChanged(String),
+    ProfileFormScriptAppendNewlineToggled(bool),
+    ProfileFormScriptSecretRefChanged(String),
     ProfileFormAddScriptStep,
     ProfileFormRemoveScriptStep(usize),
     ProfileFormTunnelNameChanged(String),
+    ProfileFormTunnelDirectionChanged(TunnelDirection),
+    ProfileFormTunnelBindHostChanged(String),
     ProfileFormTunnelBindPortChanged(String),
     ProfileFormTunnelTargetHostChanged(String),
     ProfileFormTunnelTargetPortChanged(String),
+    ProfileFormTunnelStandaloneToggled(bool),
+    ProfileFormTunnelHoldGraceChanged(String),
     ProfileFormAddTunnel,
     ProfileFormRemoveTunnel(usize),
     ProfileFormSerialPortChanged(String),
     ProfileFormSerialBaudChanged(String),
+    ProfileFormSerialDataBitsChanged(u8),
+    ProfileFormSerialParityChanged(SerialParity),
+    ProfileFormSerialStopBitsChanged(u8),
+    ProfileFormSerialFlowControlChanged(SerialFlowControl),
+    ProfileFormSerialNewlineModeChanged(NewlineMode),
     ProfileFormSerialInputModeChanged(SerialInputMode),
     ProfileFormSerialOutputModeChanged(SerialOutputMode),
     ProfileFormSerialAutoReconnectToggled(bool),
@@ -1559,6 +1661,8 @@ pub enum Message {
     QuickCommandSave,
     QuickCommandEdit(String),
     QuickCommandCancelEdit,
+    QuickCommandRequestDelete(String),
+    QuickCommandCancelDelete,
     QuickCommandDelete(String),
     ExecuteQuickCommand {
         id: String,
@@ -1571,11 +1675,18 @@ pub enum Message {
     WorkspaceDescChanged(String),
     SaveCurrentWorkspaceTemplate,
     LaunchWorkspaceTemplate(String),
+    WorkspaceRequestDelete(String),
+    WorkspaceCancelDelete,
     DeleteWorkspaceTemplate(String),
     OpenProtocolLauncherModal(ProtocolLauncherTab),
     CloseProtocolLauncherModal,
     ProtocolLauncherSelectTab(ProtocolLauncherTab),
     RefreshProtocolDiscovery,
+    ProtocolDiscoveryLoaded {
+        containers: Vec<ContainerInfo>,
+        docker_error: Option<String>,
+        serial_ports: Result<Vec<SerialPortInfo>, String>,
+    },
     LaunchDiscoveredContainer {
         runtime: DockerRuntime,
         container: String,
@@ -1589,11 +1700,15 @@ pub enum Message {
     LaunchQuickTelnet,
     CloseZmodemSendModal,
     ZmodemPathInputChanged(String),
+    ZmodemBrowseFiles,
+    ZmodemFilesPicked(Vec<PathBuf>),
     SubmitZmodemSend,
     StartZmodemSend {
         session_id: SessionId,
         files: Vec<PathBuf>,
     },
+    AcceptZmodemReceive(SessionId),
+    DeclineZmodemReceive(SessionId),
     CancelZmodem(SessionId),
     SerialSetInputMode {
         session_id: SessionId,
@@ -1700,6 +1815,7 @@ pub struct AppState {
     tabby_import: TabbyImportUiState,
     settings_ui: SettingsUiState,
     settings_origin_config: Option<AppConfig>,
+    persisted_font_size: f32,
     profile_editor: ProfileEditorState,
     status_bar: StatusBarState,
     sftp_manager: SftpManager,
@@ -1725,6 +1841,9 @@ pub struct AppState {
     ipc_handle: Option<IpcServerHandle>,
     ipc_rx: Option<Arc<Mutex<Option<mpsc::UnboundedReceiver<IpcCommand>>>>>,
     search: SearchBarState,
+    last_search_refresh: Option<Instant>,
+    search_refresh_dirty: bool,
+    search_shift_held: bool,
     pending_paste: Option<PendingPaste>,
     last_copied: Option<String>,
     selection_drag_scroll: Option<SelectionDragScrollState>,
@@ -1753,11 +1872,14 @@ pub struct AppState {
     workspaces_ui: WorkspacesUiState,
     protocol_launcher: ProtocolLauncherState,
     zmodem_send_ui: ZmodemSendUiState,
+    pending_zmodem_receive: Option<(SessionId, String, Option<u64>)>,
+    active_zmodem_session: Option<SessionId>,
     zmodem_controllers: BTreeMap<SessionId, ZmodemControllerHandle>,
     last_zmodem_notice: Option<String>,
     serial_opener: Arc<dyn SerialPortOpener>,
     serial_port_lister: Arc<dyn Fn() -> Result<Vec<SerialPortInfo>, String> + Send + Sync>,
     docker_runner_factory: Arc<dyn Fn() -> Box<dyn CommandOutputRunner> + Send + Sync>,
+    protocol_discovery_async: bool,
     sync_service: Arc<ConfigSyncService>,
     quake: QuakeController,
     desktop_integrations_enabled: bool,
@@ -1947,6 +2069,7 @@ impl AppState {
         };
         let mut sidebar = SidebarState::new();
         sidebar.set_open(config.terminal.show_profile_sidebar);
+        let persisted_font_size = config.terminal.font_size;
         let mut state = Self {
             paths,
             config,
@@ -1983,6 +2106,7 @@ impl AppState {
             tunnel_ui: TunnelUiState::default(),
             settings_ui: SettingsUiState::default(),
             settings_origin_config: None,
+            persisted_font_size,
             profile_editor: ProfileEditorState::default(),
             synced_standalone_tunnels: 0,
             known_hosts_override: None,
@@ -1995,6 +2119,9 @@ impl AppState {
             ipc_handle: None,
             ipc_rx: None,
             search: SearchBarState::default(),
+            last_search_refresh: None,
+            search_refresh_dirty: false,
+            search_shift_held: false,
             pending_paste: None,
             last_copied: None,
             selection_drag_scroll: None,
@@ -2023,6 +2150,8 @@ impl AppState {
             workspaces_ui: WorkspacesUiState::default(),
             protocol_launcher: ProtocolLauncherState::default(),
             zmodem_send_ui: ZmodemSendUiState::default(),
+            pending_zmodem_receive: None,
+            active_zmodem_session: None,
             zmodem_controllers: BTreeMap::new(),
             last_zmodem_notice: None,
             serial_opener: Arc::new(OsSerialPortOpener),
@@ -2030,6 +2159,7 @@ impl AppState {
                 list_available_serial_ports().map_err(|err| err.to_string())
             }),
             docker_runner_factory: Arc::new(|| Box::new(OsCommandRunner)),
+            protocol_discovery_async: true,
             sync_service: Arc::new(ConfigSyncService::new()),
             quake: QuakeController::default(),
             desktop_integrations_enabled: false,
@@ -2058,6 +2188,7 @@ impl AppState {
         }
         state.reload_system_ssh_config();
         state.sync_tunnel_telemetry();
+        cleanup_stale_open_with_dirs(&state.sftp_open_temp_dir);
         Ok(state)
     }
 
@@ -2109,6 +2240,7 @@ impl AppState {
         F: Fn() -> Result<Vec<SerialPortInfo>, String> + Send + Sync + 'static,
     {
         self.serial_port_lister = Arc::new(lister);
+        self.protocol_discovery_async = false;
         self
     }
 
@@ -2118,6 +2250,7 @@ impl AppState {
         F: Fn() -> Box<dyn CommandOutputRunner> + Send + Sync + 'static,
     {
         self.docker_runner_factory = Arc::new(factory);
+        self.protocol_discovery_async = false;
         self
     }
 
@@ -2168,7 +2301,9 @@ impl AppState {
 
     fn attach_zmodem_controller(&mut self, session_id: SessionId, buffer: &Arc<TerminalBuffer>) {
         let download_dir = self.sftp_download_dir.clone();
-        let engine = Arc::new(Mutex::new(ZmodemEngine::new(download_dir)));
+        let engine = Arc::new(Mutex::new(
+            ZmodemEngine::new(download_dir).with_confirm_receive(true),
+        ));
         let pending_events = Arc::new(Mutex::new(Vec::<ZmodemEvent>::new()));
         let eng_ref = Arc::clone(&engine);
         let ev_ref = Arc::clone(&pending_events);
@@ -2186,7 +2321,7 @@ impl AppState {
                 Err(err) => {
                     let mut ev_guard = ev_ref.lock().expect("zmodem events mutex poisoned");
                     ev_guard.push(ZmodemEvent::Error(err.to_string()));
-                    (incoming.to_vec(), Vec::new())
+                    (Vec::new(), abort_sequence())
                 }
             }
         })));
@@ -2665,6 +2800,7 @@ impl AppState {
             server_stats: None,
             server_stats_unsupported: false,
             mitm_blocked: false,
+            waiting_for_vault_unlock: false,
         };
         self.sessions.insert(id, SessionEntry::Ssh(slot));
         let drawer = self.build_session_sftp_drawer(id);
@@ -2785,7 +2921,11 @@ impl AppState {
             Some(self.config.terminal.word_separators.as_str()),
         ));
         let (active, status) = if connect_now && tokio::runtime::Handle::try_current().is_ok() {
-            let sess = TelnetSession::connect_on_buffer(config.clone(), Arc::clone(&buffer));
+            let sess = TelnetSession::connect_on_buffer_with_vault(
+                config.clone(),
+                Arc::clone(&buffer),
+                Some(self.vault.as_ref()),
+            );
             let st = sess.status();
             (Some(sess), st)
         } else {
@@ -2823,8 +2963,11 @@ impl AppState {
                 let st = active.status();
                 slot.apply_protocol_status(st, Instant::now());
             } else if tokio::runtime::Handle::try_current().is_ok() {
-                let sess =
-                    TelnetSession::connect_on_buffer(slot.config.clone(), Arc::clone(&slot.buffer));
+                let sess = TelnetSession::connect_on_buffer_with_vault(
+                    slot.config.clone(),
+                    Arc::clone(&slot.buffer),
+                    Some(self.vault.as_ref()),
+                );
                 let st = sess.status();
                 slot.generation = slot.generation.wrapping_add(1);
                 slot.active = Some(sess);
@@ -3219,7 +3362,8 @@ impl AppState {
             mux_attach_command: None,
             login_scripts: Vec::new(),
         };
-        let spec = ssh_target.to_target_spec(&label, 80, 24, &self.config);
+        let mut spec = ssh_target.to_target_spec(&label, 80, 24, &self.config);
+        spec.connect_config.auth_fallback_to_interactive = true;
         let sid = self.insert_ssh_session_slot(ssh_target, spec);
         if self.open_session_with_disposition(
             window_scope,
@@ -3529,7 +3673,7 @@ impl AppState {
                 self.update_in_window(window_scope, Message::SetSidebarOpen(true))
             }
             StatusBarAction::ReconnectTunnels => self.reconnect_all_tunnels(),
-            StatusBarAction::ToggleTransferDrawer => self.toggle_sftp_drawer(),
+            StatusBarAction::ToggleTransferDrawer => self.toggle_transfer_drawer(),
             StatusBarAction::LockVault => self.update(Message::VaultLock),
         }
     }
@@ -3666,6 +3810,10 @@ impl AppState {
                 self.command_palette.close();
                 self.update_in_window(window_scope, Message::ToggleBroadcastInput)
             }
+            PaletteAction::ToggleQuake => {
+                self.command_palette.close();
+                self.toggle_quake_window()
+            }
             PaletteAction::ToggleSidebar => {
                 self.command_palette.close();
                 self.update_in_window(window_scope, Message::ToggleSidebar)
@@ -3758,8 +3906,30 @@ impl AppState {
         self.visual_bell_generation.remove(&session_id);
         self.visual_bell_active.remove(&session_id);
         self.zmodem_controllers.remove(&session_id);
-        self.sftp_drawers.remove(&session_id);
-        self.pending_open_with.retain(|p| p.session_id != session_id);
+        if self.active_zmodem_session == Some(session_id) {
+            self.active_zmodem_session = None;
+        }
+        if self
+            .pending_zmodem_receive
+            .as_ref()
+            .is_some_and(|(sid, _, _)| *sid == session_id)
+        {
+            self.pending_zmodem_receive = None;
+        }
+        if let Some(drawer) = self.sftp_drawers.remove(&session_id) {
+            for w in drawer.plus.watched_files {
+                cleanup_open_with_staging_path(&self.sftp_open_temp_dir, &w.local_path);
+            }
+        }
+        let mut retained_pending = Vec::with_capacity(self.pending_open_with.len());
+        for pending in std::mem::take(&mut self.pending_open_with) {
+            if pending.session_id == session_id {
+                cleanup_open_with_staging_path(&self.sftp_open_temp_dir, &pending.local_target);
+            } else {
+                retained_pending.push(pending);
+            }
+        }
+        self.pending_open_with = retained_pending;
         if let Some(entry) = self.sessions.get(&session_id)
             && let Some(buf) = entry.buffer()
         {
@@ -4520,8 +4690,7 @@ impl AppState {
                         self.sync_tray_state();
                     }
                 }
-                self.check_watched_open_with_files();
-                Task::none()
+                self.check_watched_open_with_files()
             }
             Message::WindowUnfocused(id) => {
                 self.selection_drag_scroll = None;
@@ -4622,6 +4791,10 @@ impl AppState {
                         self.close_guard = CloseGuardState::Idle;
                         return self.minimize_windows_to_tray(vec![id]);
                     }
+                    let all_sids: Vec<SessionId> = self.sessions.keys().copied().collect();
+                    if let Some(dirty_sid) = self.dirty_remote_editor_session_in(&all_sids) {
+                        return self.focus_dirty_remote_editor(Some(id), dirty_sid);
+                    }
                     let status = self.background_work_source.status();
                     if status.has_active_work() {
                         self.close_guard = CloseGuardState::Confirming {
@@ -4651,6 +4824,7 @@ impl AppState {
                     self.close_guard = CloseGuardState::Idle;
                 }
                 if self.windows.is_empty() {
+                    self.flush_all_session_loggers();
                     if self.lifecycle == DaemonLifecycle::BackgroundRunning {
                         if let Some(win_state) = removed_win {
                             self.close_window_sessions(win_state);
@@ -4724,6 +4898,14 @@ impl AppState {
                 self.background_work_source.stop_all();
                 self.ipc_handle.take();
                 self.retired_final_window = None;
+                for drawer in self.sftp_drawers.values_mut() {
+                    for w in drawer.plus.watched_files.drain(..) {
+                        cleanup_open_with_staging_path(&self.sftp_open_temp_dir, &w.local_path);
+                    }
+                }
+                for pending in std::mem::take(&mut self.pending_open_with) {
+                    cleanup_open_with_staging_path(&self.sftp_open_temp_dir, &pending.local_target);
+                }
                 let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
                 let mut ssh_handles = Vec::new();
                 for sid in session_ids {
@@ -4756,6 +4938,7 @@ impl AppState {
                 })
             }
             Message::FinalizeExit => {
+                self.flush_all_session_loggers();
                 let mut tasks: Vec<Task<Message>> =
                     self.windows.iter().copied().map(window::close).collect();
                 tasks.push(iced::exit());
@@ -4863,8 +5046,17 @@ impl AppState {
                                 && self.search.open
                                 && !self.search.query.is_empty()
                             {
-                                let buf = entry.buffer().cloned();
-                                self.search.refresh_matches_buffer(buf.as_deref(), false);
+                                let due = self
+                                    .last_search_refresh
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+                                if due {
+                                    let buf = entry.buffer().cloned();
+                                    self.search.refresh_matches_buffer(buf.as_deref(), false);
+                                    self.last_search_refresh = Some(Instant::now());
+                                    self.search_refresh_dirty = false;
+                                } else {
+                                    self.search_refresh_dirty = true;
+                                }
                             }
                         }
                         PtyEvent::Title(title) => {
@@ -4954,9 +5146,43 @@ impl AppState {
                 self.focus_search_match(target);
                 Task::none()
             }
+            Message::SearchToggleCaseSensitive => {
+                let active_buf = self
+                    .active_session_id()
+                    .and_then(|id| self.sessions.get(&id))
+                    .and_then(SessionEntry::buffer)
+                    .cloned();
+                let target = self.search.toggle_case_sensitive(active_buf.as_deref());
+                self.focus_search_match(target);
+                Task::none()
+            }
+            Message::SearchToggleRegex => {
+                let active_buf = self
+                    .active_session_id()
+                    .and_then(|id| self.sessions.get(&id))
+                    .and_then(SessionEntry::buffer)
+                    .cloned();
+                let target = self.search.toggle_regex(active_buf.as_deref());
+                self.focus_search_match(target);
+                Task::none()
+            }
+            Message::SearchSubmit => {
+                if self.search_shift_held {
+                    self.update(Message::SearchPrev)
+                } else {
+                    self.update(Message::SearchNext)
+                }
+            }
+            Message::SearchModifiersShift(held) => {
+                self.search_shift_held = held;
+                Task::none()
+            }
             Message::SearchNext => {
                 if self.is_remote_editor_modal_open() {
                     return self.remote_editor_find_step(true);
+                }
+                if self.search_refresh_dirty {
+                    self.flush_dirty_search_refresh();
                 }
                 let target = self.search.step_next();
                 self.focus_search_match(target);
@@ -4966,11 +5192,22 @@ impl AppState {
                 if self.is_remote_editor_modal_open() {
                     return self.remote_editor_find_step(false);
                 }
+                if self.search_refresh_dirty {
+                    self.flush_dirty_search_refresh();
+                }
                 let target = self.search.step_prev();
                 self.focus_search_match(target);
                 Task::none()
             }
+            Message::SearchRefreshTick => {
+                self.flush_dirty_search_refresh();
+                Task::none()
+            }
             Message::EscapePressed => {
+                if !matches!(self.close_guard, CloseGuardState::Idle) {
+                    self.close_guard = CloseGuardState::Idle;
+                    return Task::none();
+                }
                 if self.drag_drop.is_dragging() {
                     self.drag_drop.cancel();
                     return Task::none();
@@ -4985,8 +5222,30 @@ impl AppState {
                     drawer.plus.context_menu.close();
                     return Task::none();
                 }
+                if let Some(conflict_id) = self
+                    .active_conflict_drawer()
+                    .and_then(|d| d.active_conflict().map(|c| c.transfer_id))
+                {
+                    let _ = self.transfer_queue.resolve_conflict(
+                        conflict_id,
+                        ConflictResolution::Skip,
+                        false,
+                    );
+                    self.sync_transfer_telemetry();
+                    return Task::none();
+                }
                 if let Some(sid) = self.sftp_session_for_modal() {
                     return self.handle_sftp_modal_escape(sid);
+                }
+                if let Some(sid) = self.active_ssh_session_id()
+                    && let Some(drawer) = self.sftp_drawers.get_mut(&sid)
+                    && drawer.is_open()
+                    && drawer.plus.remote.editing_path
+                {
+                    drawer.plus.remote.editing_path = false;
+                    drawer.plus.remote.text_input_focused = false;
+                    drawer.plus.remote.path_input = drawer.plus.remote.current_path.clone();
+                    return Task::none();
                 }
                 if self.settings_ui.is_open() {
                     self.close_settings_canceling_preview();
@@ -5007,6 +5266,10 @@ impl AppState {
                 if self.command_palette.is_open() {
                     self.command_palette.close();
                     return Task::none();
+                }
+                if let Some((zsid, _, _)) = &self.pending_zmodem_receive {
+                    let zsid = *zsid;
+                    return self.update_in_window(window_scope, Message::DeclineZmodemReceive(zsid));
                 }
                 if self.tabby_import.is_open() {
                     self.tabby_import.close();
@@ -5031,7 +5294,23 @@ impl AppState {
                 if self.pending_paste.take().is_some() {
                     return Task::none();
                 }
-                if self.search.open && self.search.input_focused {
+                if let Some(sid) = self
+                    .active_session_id()
+                    .filter(|sid| self.ssh_ui.session_has_blocking_prompt(*sid))
+                    .or_else(|| {
+                        self.ssh_ui
+                            .session_has_blocking_prompt(STANDALONE_TUNNEL_PROMPT_SESSION_ID)
+                            .then_some(STANDALONE_TUNNEL_PROMPT_SESSION_ID)
+                    })
+                {
+                    if self.ssh_ui.auth_prompt_for_session(sid).is_some() {
+                        self.ssh_ui.cancel_auth_prompt(sid);
+                    } else if self.ssh_ui.host_key_prompt_for_session(sid).is_some() {
+                        self.ssh_ui.respond_host_key(sid, false);
+                    }
+                    return Task::none();
+                }
+                if self.search.open {
                     self.search.close();
                 }
                 Task::none()
@@ -5042,6 +5321,7 @@ impl AppState {
                     && let Some(drawer) = self.sftp_drawers.get_mut(&sid)
                 {
                     drawer.set_panel_focused(false);
+                    drawer.plus.remote.text_input_focused = false;
                 }
                 Task::none()
             }
@@ -5276,12 +5556,12 @@ impl AppState {
                         escaped_text,
                     } => {
                         self.write_bytes_to_session(session_id, escaped_text.as_bytes());
+                        Task::none()
                     }
                     FileDropAction::UploadToSftp { session_id, path } => {
-                        self.enqueue_sftp_upload(session_id, path);
+                        self.enqueue_sftp_upload(session_id, path)
                     }
                 }
-                Task::none()
             }
             Message::ImeCommitted { session_id, text } => {
                 if !text.is_empty() {
@@ -5303,14 +5583,28 @@ impl AppState {
                                 &self.vault,
                             );
                             if matches!(reloaded, Ok(true)) {
+                                self.persisted_font_size = self.config.terminal.font_size;
                                 self.rebuild_runtime_config_caches();
                                 self.sync_ui_from_terminal_config();
                                 self.sync_terminal_options_to_sessions();
                                 self.transfer_queue
                                     .set_transfer_config(self.config.transfer.clone());
+                                if let Err(err) = self.sync_global_hotkey() {
+                                    warn!(error = %err, "failed to sync global hotkey after reload");
+                                }
+                                self.sync_tray_state();
                                 if self.settings_ui.is_open() {
-                                    self.settings_origin_config = Some(self.config.clone());
-                                    self.settings_ui.sync_from_config(&self.config);
+                                    if self
+                                        .settings_ui
+                                        .has_unsaved_changes(self.settings_origin_config.as_ref())
+                                    {
+                                        self.settings_ui.set_error(Some(
+                                            "config.toml changed on disk while you have unsaved Settings edits — Save to keep yours or Cancel to reload".to_string(),
+                                        ));
+                                    } else {
+                                        self.settings_origin_config = Some(self.config.clone());
+                                        self.settings_ui.sync_from_config(&self.config);
+                                    }
                                 }
                             }
                             reloaded
@@ -5343,11 +5637,16 @@ impl AppState {
                     Ok(()) => {
                         self.last_error = None;
                         if kind == ConfigFileKind::AppConfig {
+                            self.persisted_font_size = self.config.terminal.font_size;
                             self.rebuild_runtime_config_caches();
                             self.sync_ui_from_terminal_config();
                             self.sync_terminal_options_to_sessions();
                             self.transfer_queue
                                 .set_transfer_config(self.config.transfer.clone());
+                            if let Err(err) = self.sync_global_hotkey() {
+                                warn!(error = %err, "failed to sync global hotkey after backup restore");
+                            }
+                            self.sync_tray_state();
                             if self.settings_ui.is_open() {
                                 self.settings_origin_config = Some(self.config.clone());
                                 self.settings_ui.sync_from_config(&self.config);
@@ -5371,6 +5670,13 @@ impl AppState {
             }
             Message::VaultUnlockSubmitted(password) => {
                 self.apply_vault_password_op(password, VaultSession::unlock);
+                if !self.vault.requires_unlock() {
+                    return self.retry_sessions_waiting_for_vault();
+                }
+                Task::none()
+            }
+            Message::DismissLastError => {
+                self.last_error = None;
                 Task::none()
             }
             Message::VaultInitializeSubmitted(password) => {
@@ -5418,6 +5724,14 @@ impl AppState {
                 Task::none()
             }
             Message::CloseTab(tab_id) => {
+                let tab_sids = self
+                    .workspace_for_tab_mut(window_scope, tab_id)
+                    .and_then(|ws| ws.tabs().iter().find(|t| t.id == tab_id))
+                    .map(|t| t.root.session_ids())
+                    .unwrap_or_default();
+                if let Some(dirty_sid) = self.dirty_remote_editor_session_in(&tab_sids) {
+                    return self.focus_dirty_remote_editor(window_scope, dirty_sid);
+                }
                 if let Some(removed_sessions) = self
                     .workspace_for_tab_mut(window_scope, tab_id)
                     .and_then(|ws| ws.close_tab(tab_id))
@@ -5451,22 +5765,35 @@ impl AppState {
                 Task::none()
             }
             Message::ClosePane(pane_id) => {
-                if let Some(tab_id) = self
-                    .workspace_for_pane_mut(pane_id)
-                    .and_then(|ws| ws.tabs().iter().find(|t| t.root.session_for_pane(pane_id).is_some()))
-                    .map(|t| t.id)
-                {
+                let info = self.workspace_for_pane_mut(pane_id).and_then(|ws| {
+                    ws.tabs().iter().find_map(|t| {
+                        t.root
+                            .session_for_pane(pane_id)
+                            .map(|sid| (t.id, sid))
+                    })
+                });
+                if let Some((tab_id, sid)) = info {
+                    if let Some(dirty_sid) = self.dirty_remote_editor_session_in(&[sid]) {
+                        return self.focus_dirty_remote_editor(window_scope, dirty_sid);
+                    }
                     self.close_target_pane(window_scope, tab_id, pane_id);
                 }
                 self.sync_status_bar_drawer_open();
                 Task::none()
             }
             Message::CloseFocusedPane => {
-                if let Some((tab_id, pane_id)) = self
+                let info = self
                     .target_workspace(window_scope)
                     .and_then(|ws| ws.active_tab())
-                    .map(|tab| (tab.id, tab.focused_pane))
-                {
+                    .and_then(|tab| {
+                        tab.root
+                            .session_for_pane(tab.focused_pane)
+                            .map(|sid| (tab.id, tab.focused_pane, sid))
+                    });
+                if let Some((tab_id, pane_id, sid)) = info {
+                    if let Some(dirty_sid) = self.dirty_remote_editor_session_in(&[sid]) {
+                        return self.focus_dirty_remote_editor(window_scope, dirty_sid);
+                    }
                     self.close_target_pane(window_scope, tab_id, pane_id);
                 }
                 self.sync_status_bar_drawer_open();
@@ -5638,6 +5965,13 @@ impl AppState {
                 self.ssh_ui.set_auth_draft(session_id, index, value);
                 Task::none()
             }
+            Message::SshAuthRememberToggled {
+                session_id,
+                remember,
+            } => {
+                self.ssh_ui.set_auth_remember(session_id, remember);
+                Task::none()
+            }
             Message::SubmitSshAuthPrompt(session_id) => {
                 self.ssh_ui.submit_auth_prompt(session_id);
                 Task::none()
@@ -5650,6 +5984,15 @@ impl AppState {
                 self.ssh_ui.dismiss_mitm_alert(session_id);
                 Task::none()
             }
+            Message::ResetMitmBlock(session_id) => {
+                self.ssh_ui.dismiss_mitm_alert(session_id);
+                if let Some(SessionEntry::Ssh(slot)) = self.sessions.get_mut(&session_id) {
+                    slot.mitm_blocked = false;
+                    slot.last_error = None;
+                }
+                Task::none()
+            }
+            Message::CopyClipboardText(text) => self.copy_text_to_clipboard(text),
             Message::ToggleSidebar => {
                 if let Some(wid) = self.target_window_id(window_scope) {
                     let next = !self.effective_sidebar_open(wid);
@@ -5704,6 +6047,10 @@ impl AppState {
             }
             Message::SidebarFilterChanged(query) => {
                 self.sidebar.set_filter_query(query);
+                Task::none()
+            }
+            Message::SidebarClearFilters => {
+                self.sidebar.clear_filters();
                 Task::none()
             }
             Message::SidebarToggleTagFilter(tag) => {
@@ -5802,17 +6149,38 @@ impl AppState {
             }
             Message::CommandPaletteQueryChanged(query) => {
                 self.command_palette.set_query(query);
-                Task::none()
+                operation::snap_to(
+                    command_palette_list_id(),
+                    scrollable::RelativeOffset::START,
+                )
             }
             Message::CommandPaletteSelectNext => {
                 let count = self.command_palette_items().len();
                 self.command_palette.select_next(count);
-                Task::none()
+                let selected = self.command_palette.selected_index();
+                let y = if count <= 1 {
+                    0.0
+                } else {
+                    (selected.min(count - 1) as f32 / (count - 1) as f32).clamp(0.0, 1.0)
+                };
+                operation::snap_to(
+                    command_palette_list_id(),
+                    scrollable::RelativeOffset { x: 0.0, y },
+                )
             }
             Message::CommandPaletteSelectPrevious => {
                 let count = self.command_palette_items().len();
                 self.command_palette.select_previous(count);
-                Task::none()
+                let selected = self.command_palette.selected_index();
+                let y = if count <= 1 {
+                    0.0
+                } else {
+                    (selected.min(count - 1) as f32 / (count - 1) as f32).clamp(0.0, 1.0)
+                };
+                operation::snap_to(
+                    command_palette_list_id(),
+                    scrollable::RelativeOffset { x: 0.0, y },
+                )
             }
             Message::CommandPaletteEnterQuickConnect => {
                 self.command_palette.enter_quick_connect("");
@@ -5904,6 +6272,8 @@ impl AppState {
             | Message::SftpSessionToggleTransfersPanel(_)
             | Message::SftpShortcut(_)
             | Message::SftpSessionPathInputChanged(_, _)
+            | Message::SftpSessionBeginEditPath(_)
+            | Message::SftpSessionCancelEditPath(_)
             | Message::SftpSessionNavigateSubmitted(_)
             | Message::SftpSessionNavigateTo { .. }
             | Message::SftpSessionBack(_)
@@ -5921,6 +6291,9 @@ impl AppState {
             | Message::SftpSessionRemoveBookmark { .. }
             | Message::SftpSessionSortBy(_, _)
             | Message::SftpSessionRowClicked { .. }
+            | Message::SftpSessionShiftClickEntry { .. }
+            | Message::SftpSessionStepSelection { .. }
+            | Message::SftpSessionActivateSelected(_)
             | Message::SftpSessionOpenContextMenu { .. }
             | Message::SftpSessionUploadFiles(_)
             | Message::SftpSessionUploadFolder(_)
@@ -5930,6 +6303,8 @@ impl AppState {
             | Message::SftpOpenWithAppsLoaded { .. }
             | Message::SftpOpenWithSearchChanged(_)
             | Message::SftpOpenWithSelectApp(_)
+            | Message::SftpOpenWithSelectNext
+            | Message::SftpOpenWithSelectPrev
             | Message::SftpOpenWithConfirm
             | Message::SftpOpenWithBrowseCustom
             | Message::SftpSessionOpenWithDirEnqueued { .. }
@@ -5940,6 +6315,11 @@ impl AppState {
             | Message::SftpOpenWithStopWatch { .. }
             | Message::SftpDismissContextMenu
             | Message::SftpContextAction(_)
+            | Message::SftpConfirmDelete(_)
+            | Message::SftpDismissTransferNotice(_)
+            | Message::SftpSymlinkStatResult { .. }
+            | Message::SftpPropertiesReadLinkResult { .. }
+            | Message::SftpOpenWithWatchedHashes(_)
             | Message::SftpDismissModal(_)
             | Message::SftpModalNameChanged(_)
             | Message::SftpModalConfirmCreateOrRename
@@ -5952,6 +6332,8 @@ impl AppState {
             | Message::SftpModalConfirmUnsaved { .. }
             | Message::SftpModalCancelUnsaved
             | Message::SftpModalSaveFile
+            | Message::SftpModalDownloadCurrentFile(_)
+            | Message::SftpModalOpenWithCurrentFile(_)
             | Message::SftpModalReloadFile
             | Message::SftpModalSwitchToEdit
             | Message::SftpModalToggleWordWrap
@@ -5985,7 +6367,7 @@ impl AppState {
                     self.focus_sftp_session(session_id);
                     let action = classify_file_drop(session_id, &path, true, false, true);
                     if let FileDropAction::UploadToSftp { session_id, path } = action {
-                        self.enqueue_sftp_upload(session_id, path);
+                        return self.enqueue_sftp_upload(session_id, path);
                     }
                 }
                 Task::none()
@@ -6136,36 +6518,36 @@ impl AppState {
                 Task::none()
             }
             Message::TransferQueueUpdated(snap) => {
-                let prev_done = self.sftp_drawer().queue_snapshot().completed_count;
-                let new_done = snap.completed_count;
+                let prev_done_by_session: BTreeMap<SessionId, usize> = self
+                    .sftp_drawers
+                    .iter()
+                    .map(|(&sid, d)| (sid, d.queue_snapshot().completed_count))
+                    .collect();
                 let snap_ref = snap.clone();
                 self.sync_transfer_telemetry_from(snap);
                 if !self.transfer_queue.has_reconnectable_failures() {
                     self.transfer_recovery_probes = 0;
                 }
                 let completed_upload_sessions = self.process_open_with_transfer_updates(&snap_ref);
-                let mut tasks = Vec::new();
-                let mut refreshed_sessions = BTreeSet::new();
-                if new_done > prev_done
-                    && self.sftp_drawer().is_open()
-                    && let Some(active_sid) = self.active_ssh_session_id()
-                {
-                    refreshed_sessions.insert(active_sid);
-                    tasks.push(self.refresh_open_sftp_after_transfer());
-                }
-                for sid in completed_upload_sessions {
-                    if refreshed_sessions.insert(sid)
-                        && let Some(drawer) = self.sftp_drawers.get(&sid)
+                let mut to_refresh: BTreeMap<SessionId, String> = BTreeMap::new();
+                for (&sid, drawer) in &self.sftp_drawers {
+                    let prev_done = prev_done_by_session.get(&sid).copied().unwrap_or(0);
+                    let new_done = drawer.queue_snapshot().completed_count;
+                    if (new_done > prev_done || completed_upload_sessions.contains(&sid))
                         && drawer.is_open()
                         && !drawer.is_loading()
+                        && self.ssh_endpoint_for(sid).is_some()
                     {
-                        let path = drawer.current_path().to_string();
-                        tasks.push(self.sftp_refresh_task(sid, path));
+                        to_refresh.insert(sid, drawer.current_path().to_string());
                     }
                 }
-                if tasks.is_empty() {
+                if to_refresh.is_empty() {
                     Task::none()
                 } else {
+                    let tasks = to_refresh
+                        .into_iter()
+                        .map(|(sid, path)| self.sftp_refresh_task(sid, path))
+                        .collect::<Vec<_>>();
                     Task::batch(tasks)
                 }
             }
@@ -6209,10 +6591,23 @@ impl AppState {
                 self.sync_transfer_telemetry();
                 Task::none()
             }
+            Message::PauseAllTransfers => {
+                self.apply_bulk_transfer_action(BulkTransferAction::PauseAll);
+                Task::none()
+            }
+            Message::ResumeAllTransfers => {
+                self.apply_bulk_transfer_action(BulkTransferAction::ResumeAll);
+                Task::none()
+            }
+            Message::RetryFailedTransfers => {
+                self.apply_bulk_transfer_action(BulkTransferAction::RetryFailed);
+                Task::none()
+            }
             Message::ClearFinishedTransfers => {
                 self.clear_finished_transfers_for_active_drawer();
                 Task::none()
             }
+            Message::WindowNavKeyPressed(nav_key) => self.handle_window_nav_key(nav_key),
             Message::OpenTunnelCreateModal => {
                 self.command_palette.close();
                 let default_session = self
@@ -6320,6 +6715,11 @@ impl AppState {
                 Task::none()
             }
             Message::SubmitTunnelCreate => self.submit_tunnel_create(),
+            Message::StartTunnelAfterTeardown {
+                rule,
+                profile_id,
+                session_id,
+            } => self.start_tunnel_rule(rule, profile_id, session_id),
             Message::TunnelPublicBindConfirm => self.confirm_public_bind(),
             Message::TunnelPublicBindCancel => {
                 self.tunnel_ui.cancel_public_bind();
@@ -6431,6 +6831,50 @@ impl AppState {
                 self.settings_ui.set_vault_backend(backend);
                 Task::none()
             }
+            Message::SettingsVaultUnlockInputChanged(val) => {
+                self.settings_ui.set_vault_unlock_draft(val);
+                Task::none()
+            }
+            Message::SettingsVaultUnlockSubmit => {
+                let pass = self.settings_ui.vault_unlock_draft().to_string();
+                self.settings_ui.clear_vault_unlock_draft();
+                self.apply_vault_password_op(pass, VaultSession::unlock);
+                if self.vault.requires_unlock() {
+                    self.settings_ui.set_error(self.last_error.clone());
+                    Task::none()
+                } else {
+                    self.settings_ui.set_error(None);
+                    self.settings_ui
+                        .set_saved_notice(Some("Vault unlocked".to_string()));
+                    self.retry_sessions_waiting_for_vault()
+                }
+            }
+            Message::SettingsVaultRotateCurrentChanged(val) => {
+                self.settings_ui.set_vault_rotate_old(val);
+                Task::none()
+            }
+            Message::SettingsVaultRotateNewChanged(val) => {
+                self.settings_ui.set_vault_rotate_new(val);
+                Task::none()
+            }
+            Message::SettingsVaultRotateSubmit => {
+                let cur = zeroize::Zeroizing::new(self.settings_ui.vault_rotate_old().to_string());
+                let next = zeroize::Zeroizing::new(self.settings_ui.vault_rotate_new().to_string());
+                self.settings_ui.clear_vault_rotate_drafts();
+                match self.vault.change_master_password(cur.as_str(), next.as_str()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.settings_ui.set_error(None);
+                        self.settings_ui.set_saved_notice(Some(
+                            "Vault master password rotated successfully".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.settings_ui.set_error(Some(err.to_string()));
+                    }
+                }
+                Task::none()
+            }
             Message::SettingsAutoLockChanged(value) => {
                 self.settings_ui.set_auto_lock_text(value);
                 Task::none()
@@ -6492,6 +6936,11 @@ impl AppState {
                 self.profile_editor.validation_error = None;
                 Task::none()
             }
+            Message::ProfileFormLocalArgsChanged(val) => {
+                self.profile_editor.local_args = val;
+                self.profile_editor.validation_error = None;
+                Task::none()
+            }
             Message::ProfileFormLocalDirChanged(val) => {
                 self.profile_editor.local_working_dir = val;
                 self.profile_editor.validation_error = None;
@@ -6528,8 +6977,10 @@ impl AppState {
                 Task::none()
             }
             Message::ProfileFormForgetSecret => {
-                self.profile_editor.existing_secret_ref = None;
-                self.profile_editor.secret_draft.clear();
+                if let Some(old_ref) = self.profile_editor.existing_secret_ref.take() {
+                    self.profile_editor.forgotten_secret_refs.push(old_ref);
+                }
+                self.profile_editor.secret_draft.zeroize();
                 self.profile_editor.validation_error = None;
                 Task::none()
             }
@@ -6580,9 +7031,13 @@ impl AppState {
                 Task::none()
             }
             Message::ProfileFormForgetProxySecret => {
+                let mut old_proxy_ref = None;
                 if let Some(proxy) = self.profile_editor.active_proxy_draft_mut() {
-                    proxy.existing_secret_ref = None;
-                    proxy.secret_draft.clear();
+                    old_proxy_ref = proxy.existing_secret_ref.take();
+                    proxy.secret_draft.zeroize();
+                }
+                if let Some(r) = old_proxy_ref {
+                    self.profile_editor.forgotten_secret_refs.push(r);
                 }
                 self.profile_editor.validation_error = None;
                 Task::none()
@@ -6653,11 +7108,17 @@ impl AppState {
                 self.profile_editor.mux_attach_command = val;
                 Task::none()
             }
-            Message::ProfileSave => {
-                self.apply_profile_save();
+            Message::ProfileSave => self.apply_profile_save(),
+            Message::ProfileRequestDelete(profile_id) => {
+                self.profile_editor.pending_delete_id = Some(profile_id);
+                Task::none()
+            }
+            Message::ProfileCancelDelete => {
+                self.profile_editor.pending_delete_id = None;
                 Task::none()
             }
             Message::ProfileDelete(profile_id) => {
+                self.profile_editor.pending_delete_id = None;
                 self.apply_profile_delete(&profile_id);
                 Task::none()
             }
@@ -6973,7 +7434,7 @@ impl AppState {
                 Task::none()
             }
             Message::ResetFontSize => {
-                self.config.terminal.font_size = TerminalConfig::default().font_size;
+                self.config.terminal.font_size = self.persisted_font_size;
                 if self.settings_ui.is_open() {
                     self.settings_ui.sync_from_config(&self.config);
                 }
@@ -7071,6 +7532,30 @@ impl AppState {
             }
             Message::SettingsMinimizeToTrayToggled(enabled) => {
                 self.settings_ui.set_minimize_to_tray(enabled);
+                Task::none()
+            }
+            Message::SettingsTrayNotificationsToggled(enabled) => {
+                self.settings_ui.set_tray_show_notifications(enabled);
+                Task::none()
+            }
+            Message::SettingsQuakeEnabledToggled(enabled) => {
+                self.settings_ui.set_quake_enabled(enabled);
+                Task::none()
+            }
+            Message::SettingsQuakeEdgeSelected(edge) => {
+                self.settings_ui.set_quake_edge(edge);
+                Task::none()
+            }
+            Message::SettingsQuakeSizeChanged(value) => {
+                self.settings_ui.set_quake_size_text(value);
+                Task::none()
+            }
+            Message::SettingsQuakeHotkeyChanged(value) => {
+                self.settings_ui.set_quake_hotkey(value);
+                Task::none()
+            }
+            Message::SettingsQuakeHideOnBlurToggled(enabled) => {
+                self.settings_ui.set_quake_hide_on_blur(enabled);
                 Task::none()
             }
             Message::SettingsThemeOverrideChanged { field, value } => {
@@ -7184,6 +7669,14 @@ impl AppState {
                 self.settings_ui.reset_keybinding(action);
                 self.config.keybindings = self.settings_ui.draft().keybindings.clone();
                 self.rebuild_runtime_config_caches();
+                Task::none()
+            }
+            Message::SettingsRequestResetAllKeybindings => {
+                self.settings_ui.request_reset_all_keybindings();
+                Task::none()
+            }
+            Message::SettingsCancelResetAllKeybindings => {
+                self.settings_ui.cancel_reset_all_keybindings();
                 Task::none()
             }
             Message::SettingsResetAllKeybindings => {
@@ -7314,13 +7807,25 @@ impl AppState {
                 self.quick_commands_ui.clear_draft();
                 Task::none()
             }
+            Message::QuickCommandRequestDelete(id) => {
+                self.quick_commands_ui.confirm_delete_id = Some(id);
+                Task::none()
+            }
+            Message::QuickCommandCancelDelete => {
+                self.quick_commands_ui.confirm_delete_id = None;
+                Task::none()
+            }
             Message::QuickCommandDelete(id) => {
                 self.quick_commands.commands.retain(|c| c.id != id);
+                if self.quick_commands_ui.confirm_delete_id.as_deref() == Some(id.as_str()) {
+                    self.quick_commands_ui.confirm_delete_id = None;
+                }
                 if self.quick_commands_ui.editing_id.as_deref() == Some(id.as_str()) {
                     self.quick_commands_ui.clear_draft();
                 }
                 if self.quick_commands_ui.confirm_pending_id.as_deref() == Some(id.as_str()) {
                     self.quick_commands_ui.confirm_pending_id = None;
+                    self.quick_commands_ui.confirm_broadcast_override = None;
                 }
                 if let Err(err) = save_quick_commands(&self.paths, &self.quick_commands) {
                     self.quick_commands_ui.error = Some(err.to_string());
@@ -7341,6 +7846,7 @@ impl AppState {
                     if cmd.confirm_before_run {
                         self.quick_commands_ui.open_fresh();
                         self.quick_commands_ui.confirm_pending_id = Some(id);
+                        self.quick_commands_ui.confirm_broadcast_override = broadcast_override;
                     } else {
                         self.run_quick_command_now(window_scope, &cmd, broadcast_override);
                     }
@@ -7349,6 +7855,7 @@ impl AppState {
             }
             Message::ConfirmExecuteQuickCommand(id) => {
                 self.quick_commands_ui.confirm_pending_id = None;
+                let broadcast_override = self.quick_commands_ui.confirm_broadcast_override.take();
                 if let Some(cmd) = self
                     .quick_commands
                     .commands
@@ -7356,12 +7863,13 @@ impl AppState {
                     .find(|c| c.id == id)
                     .cloned()
                 {
-                    self.run_quick_command_now(window_scope, &cmd, None);
+                    self.run_quick_command_now(window_scope, &cmd, broadcast_override);
                 }
                 Task::none()
             }
             Message::CancelQuickCommandConfirm => {
                 self.quick_commands_ui.confirm_pending_id = None;
+                self.quick_commands_ui.confirm_broadcast_override = None;
                 Task::none()
             }
             Message::OpenWorkspacesModal => {
@@ -7393,8 +7901,19 @@ impl AppState {
                 self.workspaces_ui.close();
                 task
             }
+            Message::WorkspaceRequestDelete(id) => {
+                self.workspaces_ui.confirm_delete_id = Some(id);
+                Task::none()
+            }
+            Message::WorkspaceCancelDelete => {
+                self.workspaces_ui.confirm_delete_id = None;
+                Task::none()
+            }
             Message::DeleteWorkspaceTemplate(id) => {
                 self.workspaces_cfg.workspaces.retain(|w| w.id != id);
+                if self.workspaces_ui.confirm_delete_id.as_deref() == Some(id.as_str()) {
+                    self.workspaces_ui.confirm_delete_id = None;
+                }
                 if let Err(err) = save_workspaces(&self.paths, &self.workspaces_cfg) {
                     self.workspaces_ui.error = Some(err.to_string());
                 }
@@ -7407,11 +7926,11 @@ impl AppState {
                 self.protocol_launcher.open = true;
                 self.protocol_launcher.tab = tab;
                 self.protocol_launcher.error = None;
-                self.refresh_protocol_discovery();
-                Task::none()
+                self.refresh_protocol_discovery()
             }
             Message::CloseProtocolLauncherModal => {
                 self.protocol_launcher.open = false;
+                self.protocol_launcher.loading = false;
                 self.protocol_launcher.error = None;
                 Task::none()
             }
@@ -7420,8 +7939,13 @@ impl AppState {
                 self.protocol_launcher.error = None;
                 Task::none()
             }
-            Message::RefreshProtocolDiscovery => {
-                self.refresh_protocol_discovery();
+            Message::RefreshProtocolDiscovery => self.refresh_protocol_discovery(),
+            Message::ProtocolDiscoveryLoaded {
+                containers,
+                docker_error,
+                serial_ports,
+            } => {
+                self.apply_protocol_discovery(containers, docker_error, serial_ports);
                 Task::none()
             }
             Message::LaunchDiscoveredContainer { runtime, container } => {
@@ -7548,6 +8072,37 @@ impl AppState {
                 self.zmodem_send_ui.error = None;
                 Task::none()
             }
+            Message::ZmodemBrowseFiles => {
+                self.begin_os_dialog();
+                let start_dir = self.sftp_download_dir.clone();
+                Task::perform(
+                    async move {
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Select File(s) to Send via Zmodem")
+                            .set_directory(start_dir)
+                            .pick_files()
+                            .await;
+                        picked
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|h| h.path().to_path_buf())
+                            .collect::<Vec<_>>()
+                    },
+                    Message::ZmodemFilesPicked,
+                )
+            }
+            Message::ZmodemFilesPicked(paths) => {
+                self.end_os_dialog();
+                if !paths.is_empty() {
+                    self.zmodem_send_ui.file_path_draft = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.zmodem_send_ui.error = None;
+                }
+                Task::none()
+            }
             Message::SubmitZmodemSend => {
                 let Some(sid) = self.zmodem_send_ui.session_id else {
                     return Task::none();
@@ -7579,6 +8134,14 @@ impl AppState {
                     self.last_error = Some(err.clone());
                     self.last_zmodem_notice = Some(format!("Zmodem send failed: {err}"));
                 }
+                Task::none()
+            }
+            Message::AcceptZmodemReceive(session_id) => {
+                self.respond_zmodem_receive(session_id, true);
+                Task::none()
+            }
+            Message::DeclineZmodemReceive(session_id) => {
+                self.respond_zmodem_receive(session_id, false);
                 Task::none()
             }
             Message::CancelZmodem(session_id) => {
@@ -7644,7 +8207,7 @@ impl AppState {
             }
             Message::SerialDisconnect(session_id) => {
                 if let Some(SessionEntry::Serial(slot)) = self.sessions.get_mut(&session_id) {
-                    if let Some(active) = &slot.active {
+                    if let Some(active) = slot.active.take() {
                         active.disconnect();
                     }
                     slot.apply_protocol_status(ProtocolStatus::Disconnected, Instant::now());
@@ -7670,7 +8233,7 @@ impl AppState {
             }
             Message::TelnetDisconnect(session_id) => {
                 if let Some(SessionEntry::Telnet(slot)) = self.sessions.get_mut(&session_id) {
-                    if let Some(active) = &slot.active {
+                    if let Some(active) = slot.active.take() {
                         active.disconnect();
                     }
                     slot.apply_protocol_status(ProtocolStatus::Disconnected, Instant::now());
@@ -7732,6 +8295,20 @@ impl AppState {
                 self.profile_editor.script_is_regex_draft = enabled;
                 Task::none()
             }
+            Message::ProfileFormScriptDelayChanged(val) => {
+                self.profile_editor.script_delay_ms_draft = val;
+                self.profile_editor.validation_error = None;
+                Task::none()
+            }
+            Message::ProfileFormScriptAppendNewlineToggled(enabled) => {
+                self.profile_editor.script_append_newline_draft = enabled;
+                Task::none()
+            }
+            Message::ProfileFormScriptSecretRefChanged(val) => {
+                self.profile_editor.script_secret_ref_draft = val;
+                self.profile_editor.validation_error = None;
+                Task::none()
+            }
             Message::ProfileFormAddScriptStep => {
                 if let Err(err) = self.profile_editor.add_login_script_step() {
                     self.profile_editor.validation_error = Some(err);
@@ -7749,6 +8326,16 @@ impl AppState {
                 self.profile_editor.validation_error = None;
                 Task::none()
             }
+            Message::ProfileFormTunnelDirectionChanged(dir) => {
+                self.profile_editor.tunnel_dir_draft = dir;
+                self.profile_editor.validation_error = None;
+                Task::none()
+            }
+            Message::ProfileFormTunnelBindHostChanged(val) => {
+                self.profile_editor.tunnel_bind_host_draft = val;
+                self.profile_editor.validation_error = None;
+                Task::none()
+            }
             Message::ProfileFormTunnelBindPortChanged(val) => {
                 self.profile_editor.tunnel_bind_port_draft = val;
                 self.profile_editor.validation_error = None;
@@ -7761,6 +8348,15 @@ impl AppState {
             }
             Message::ProfileFormTunnelTargetPortChanged(val) => {
                 self.profile_editor.tunnel_target_port_draft = val;
+                self.profile_editor.validation_error = None;
+                Task::none()
+            }
+            Message::ProfileFormTunnelStandaloneToggled(enabled) => {
+                self.profile_editor.tunnel_standalone_draft = enabled;
+                Task::none()
+            }
+            Message::ProfileFormTunnelHoldGraceChanged(val) => {
+                self.profile_editor.tunnel_hold_grace_draft = val;
                 self.profile_editor.validation_error = None;
                 Task::none()
             }
@@ -7784,6 +8380,26 @@ impl AppState {
             Message::ProfileFormSerialBaudChanged(val) => {
                 self.profile_editor.serial_baud_rate = val;
                 self.profile_editor.validation_error = None;
+                Task::none()
+            }
+            Message::ProfileFormSerialDataBitsChanged(bits) => {
+                self.profile_editor.serial_data_bits = bits.clamp(5, 8);
+                Task::none()
+            }
+            Message::ProfileFormSerialParityChanged(parity) => {
+                self.profile_editor.serial_parity = parity;
+                Task::none()
+            }
+            Message::ProfileFormSerialStopBitsChanged(bits) => {
+                self.profile_editor.serial_stop_bits = if bits == 2 { 2 } else { 1 };
+                Task::none()
+            }
+            Message::ProfileFormSerialFlowControlChanged(flow) => {
+                self.profile_editor.serial_flow_control = flow;
+                Task::none()
+            }
+            Message::ProfileFormSerialNewlineModeChanged(nl) => {
+                self.profile_editor.serial_newline_mode = nl;
                 Task::none()
             }
             Message::ProfileFormSerialInputModeChanged(mode) => {
@@ -7950,7 +8566,9 @@ impl AppState {
     }
 
     fn should_minimize_to_tray_on_close(&self) -> bool {
-        self.config.tray.enabled && self.config.tray.minimize_to_tray
+        self.config.tray.enabled
+            && self.config.tray.minimize_to_tray
+            && self.tray_adapter.is_active()
     }
 
     fn minimize_windows_to_tray(&mut self, windows: Vec<window::Id>) -> Task<Message> {
@@ -8140,6 +8758,7 @@ impl AppState {
             self.workspaces_ui.error = Some(format!("Unknown workspace template: {template_id}"));
             return Task::none();
         };
+        let before_pending = self.pending_remote_connects.len();
         let mut created_tabs = Vec::new();
         for tab_layout in &tpl.tabs {
             let mut leaf_panes = Vec::new();
@@ -8167,6 +8786,19 @@ impl AppState {
                 }
             }
         }
+        let queued_connect_sids: BTreeSet<SessionId> = self
+            .pending_remote_connects
+            .drain(before_pending..)
+            .map(|intent| intent.session_id)
+            .collect();
+        let mut connect_sids = Vec::new();
+        for (_, _, _, root, _, _) in &created_tabs {
+            for sid in root.session_ids() {
+                if queued_connect_sids.contains(&sid) || self.ssh_session(sid).is_some() {
+                    connect_sids.push(sid);
+                }
+            }
+        }
         let mut first_tab_idx = None;
         let tab_count = created_tabs.len();
         if let Some(ws) = self.target_workspace_mut(window_scope) {
@@ -8185,20 +8817,68 @@ impl AppState {
                 ws.set_active_tab_index(target_idx);
             }
         } else {
+            connect_sids.clear();
             for (_, _, _, root, _, _) in created_tabs {
                 for sid in root.session_ids() {
                     self.remove_session(sid);
                 }
             }
         }
-        Task::none()
+        let tasks: Vec<Task<Message>> = connect_sids
+            .into_iter()
+            .map(|sid| self.start_ssh_connect(sid))
+            .collect();
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
     }
 
-    fn refresh_protocol_discovery(&mut self) {
-        let runner = (self.docker_runner_factory)();
-        let discovery = DockerDiscovery::new(runner);
-        self.protocol_launcher.containers = discovery.list_all_containers(false);
-        match (self.serial_port_lister)() {
+    fn refresh_protocol_discovery(&mut self) -> Task<Message> {
+        let docker_factory = Arc::clone(&self.docker_runner_factory);
+        let serial_lister = Arc::clone(&self.serial_port_lister);
+        if !self.protocol_discovery_async {
+            let runner = (docker_factory)();
+            let discovery = DockerDiscovery::new(runner);
+            let (containers, docker_error) = discovery.list_all_containers_with_diagnostics(false);
+            let serial_ports = (serial_lister)();
+            self.apply_protocol_discovery(containers, docker_error, serial_ports);
+            return Task::none();
+        }
+        self.protocol_launcher.loading = true;
+        self.protocol_launcher.error = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let runner = (docker_factory)();
+                    let discovery = DockerDiscovery::new(runner);
+                    let (containers, docker_error) =
+                        discovery.list_all_containers_with_diagnostics(false);
+                    let serial_ports = (serial_lister)();
+                    (containers, docker_error, serial_ports)
+                })
+                .await
+                .unwrap_or_else(|err| (Vec::new(), Some(format!("Discovery failed: {err}")), Ok(Vec::new())))
+            },
+            |(containers, docker_error, serial_ports)| Message::ProtocolDiscoveryLoaded {
+                containers,
+                docker_error,
+                serial_ports,
+            },
+        )
+    }
+
+    fn apply_protocol_discovery(
+        &mut self,
+        containers: Vec<ContainerInfo>,
+        docker_error: Option<String>,
+        serial_ports: Result<Vec<SerialPortInfo>, String>,
+    ) {
+        self.protocol_launcher.loading = false;
+        self.protocol_launcher.containers = containers;
+        let mut combined_err = docker_error;
+        match serial_ports {
             Ok(ports) => {
                 if self.protocol_launcher.serial_port_input.trim().is_empty()
                     && let Some(first) = ports.first()
@@ -8209,9 +8889,10 @@ impl AppState {
             }
             Err(err) => {
                 self.protocol_launcher.serial_ports.clear();
-                self.protocol_launcher.error = Some(err);
+                combined_err = Some(err);
             }
         }
+        self.protocol_launcher.error = combined_err;
     }
 
     fn drain_zmodem_events(&mut self, session_id: SessionId) {
@@ -8235,11 +8916,22 @@ impl AppState {
                         Some("Zmodem remote ready (rz): open Send File to transfer".to_string());
                     self.zmodem_send_ui.open_for(session_id);
                 }
+                ZmodemEvent::ReceiveOffer {
+                    file_name,
+                    total_bytes,
+                } => {
+                    self.pending_zmodem_receive =
+                        Some((session_id, file_name.clone(), total_bytes));
+                    self.active_zmodem_session = Some(session_id);
+                    self.last_zmodem_notice =
+                        Some(format!("Zmodem incoming file offer: {file_name}"));
+                }
                 ZmodemEvent::TransferStarted {
                     direction,
                     file_name,
                     total_bytes,
                 } => {
+                    self.active_zmodem_session = Some(session_id);
                     let dir_label = match direction {
                         ZmodemDirection::Send => "Sending",
                         ZmodemDirection::Receive => "Receiving",
@@ -8286,12 +8978,63 @@ impl AppState {
                     self.set_session_tab_progress(session_id, TerminalProgressState::Normal(100));
                 }
                 ZmodemEvent::SessionFinished => {
+                    if self.active_zmodem_session == Some(session_id) {
+                        self.active_zmodem_session = None;
+                    }
                     self.set_session_tab_progress(session_id, TerminalProgressState::Hidden);
                 }
                 ZmodemEvent::Error(err) => {
+                    if self.active_zmodem_session == Some(session_id) {
+                        self.active_zmodem_session = None;
+                    }
                     self.last_zmodem_notice = Some(format!("Zmodem error: {err}"));
                     self.set_session_tab_progress(session_id, TerminalProgressState::Error(100));
                 }
+            }
+        }
+    }
+
+    fn respond_zmodem_receive(&mut self, session_id: SessionId, accept: bool) {
+        if self
+            .pending_zmodem_receive
+            .as_ref()
+            .is_some_and(|(sid, _, _)| *sid == session_id)
+        {
+            self.pending_zmodem_receive = None;
+        }
+        let Some(ctrl) = self.zmodem_controllers.get(&session_id).cloned() else {
+            return;
+        };
+        let step_res = {
+            let mut guard = ctrl.engine.lock().expect("zmodem engine mutex poisoned");
+            if accept {
+                guard.accept_pending_receive().map_err(|e| e.to_string())
+            } else {
+                Ok(guard.reject_pending_receive())
+            }
+        };
+        match step_res {
+            Ok(step) => {
+                if !step.events.is_empty() {
+                    ctrl.pending_events
+                        .lock()
+                        .expect("zmodem pending_events mutex poisoned")
+                        .extend(step.events);
+                }
+                if !step.wire_output.is_empty()
+                    && let Err(err) = self.write_zmodem_wire_bytes(session_id, &step.wire_output)
+                {
+                    self.last_error = Some(err.clone());
+                    self.last_zmodem_notice = Some(format!("Zmodem wire error: {err}"));
+                }
+                self.drain_zmodem_events(session_id);
+            }
+            Err(err) => {
+                if self.active_zmodem_session == Some(session_id) {
+                    self.active_zmodem_session = None;
+                }
+                self.last_error = Some(err.clone());
+                self.last_zmodem_notice = Some(format!("Zmodem receive error: {err}"));
             }
         }
     }
@@ -8341,6 +9084,16 @@ impl AppState {
     }
 
     fn cancel_zmodem_session(&mut self, session_id: SessionId) {
+        if self
+            .pending_zmodem_receive
+            .as_ref()
+            .is_some_and(|(sid, _, _)| *sid == session_id)
+        {
+            self.pending_zmodem_receive = None;
+        }
+        if self.active_zmodem_session == Some(session_id) {
+            self.active_zmodem_session = None;
+        }
         let Some(ctrl) = self.zmodem_controllers.get(&session_id).cloned() else {
             return;
         };
@@ -8532,11 +9285,21 @@ impl AppState {
         match result {
             Ok((msg, created_gist_id)) => {
                 if !is_push {
+                    let prev_local_dir = self.config.sync.local_dir.clone();
                     if let Ok((cfg, profiles)) = ensure_config_files(&self.paths) {
                         self.config = cfg;
+                        if prev_local_dir.is_some() {
+                            self.config.sync.local_dir = prev_local_dir;
+                        }
+                        self.persisted_font_size = self.config.terminal.font_size;
                         self.profiles = profiles;
                         self.rebuild_runtime_config_caches();
+                        self.sync_ui_from_terminal_config();
                         self.sync_terminal_options_to_sessions();
+                        self.transfer_queue
+                            .set_transfer_config(self.config.transfer.clone());
+                        let _ = self.sync_global_hotkey();
+                        self.sync_tray_state();
                         self.sync_tunnel_telemetry();
                     }
                     if let Ok(qc) = load_quick_commands(&self.paths) {
@@ -8564,7 +9327,8 @@ impl AppState {
                 self.last_error = None;
             }
             Err(err) => {
-                self.settings_ui.set_sync_status_notice(Some(format!("Sync failed: {err}")));
+                self.settings_ui
+                    .set_sync_status_error(format!("Sync failed: {err}"));
                 self.settings_ui.set_error(Some(err.clone()));
                 self.last_error = Some(err);
             }
@@ -8628,6 +9392,7 @@ impl AppState {
             .as_ref()
             .map(|c| c.terminal.show_profile_sidebar);
         self.config = next_cfg;
+        self.persisted_font_size = self.config.terminal.font_size;
         self.settings_origin_config = None;
         self.sftp_download_dir_overridden = false;
         self.rebuild_runtime_config_caches();
@@ -8656,6 +9421,9 @@ impl AppState {
                     follow_up_tasks.push(self.restore_tray_hidden_windows());
                 }
             }
+        }
+        if let Err(err) = self.sync_global_hotkey() {
+            warn!(error = %err, "failed to sync global hotkey after settings save");
         }
         self.sync_tray_state();
         self.last_error = None;
@@ -8725,7 +9493,109 @@ impl AppState {
         self.profile_editor.set_jump_host_candidates(candidates);
     }
 
-    fn apply_profile_save(&mut self) {
+    fn collect_profile_secret_refs(profile: &Profile) -> BTreeSet<String> {
+        let mut refs = BTreeSet::new();
+        match &profile.target {
+            ProfileTarget::Ssh {
+                auth,
+                proxy,
+                login_scripts,
+                ..
+            } => {
+                match auth {
+                    SshAuthMethod::Password {
+                        vault_secret_ref: Some(r),
+                    }
+                    | SshAuthMethod::PublicKey {
+                        vault_secret_ref: Some(r),
+                        ..
+                    } => {
+                        refs.insert(r.clone());
+                    }
+                    _ => {}
+                }
+                if let Some(p) = proxy
+                    && let Some(r) = &p.vault_secret_ref
+                {
+                    refs.insert(r.clone());
+                }
+                for step in login_scripts {
+                    if let Some(r) = &step.secret_ref {
+                        refs.insert(r.clone());
+                    }
+                }
+            }
+            ProfileTarget::Telnet { login_scripts, .. } => {
+                for step in login_scripts {
+                    if let Some(r) = &step.secret_ref {
+                        refs.insert(r.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        refs
+    }
+
+    fn delete_unreferenced_vault_secrets(&self, candidates: impl IntoIterator<Item = String>) {
+        if self.vault.requires_unlock() {
+            return;
+        }
+        let still_used: BTreeSet<String> = self
+            .profiles
+            .profiles
+            .iter()
+            .flat_map(Self::collect_profile_secret_refs)
+            .collect();
+        for secret_ref in candidates {
+            if !still_used.contains(&secret_ref) {
+                let _ = self.vault.delete_secret(&secret_ref);
+            }
+        }
+    }
+
+    fn trigger_background_auto_sync(&mut self) -> Task<Message> {
+        let passphrase = {
+            let trimmed = self.settings_ui.sync_passphrase_draft().trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let service = Arc::clone(&self.sync_service);
+        let paths = self.paths.clone();
+        let sync_cfg = self.config.sync.clone();
+        let vault = Arc::clone(&self.vault);
+        let fut = async move {
+            service
+                .push(&paths, &sync_cfg, Some(&*vault), passphrase.as_deref())
+                .await
+                .map(|out| {
+                    (
+                        format!(
+                            "Pushed {} bytes to {}",
+                            out.bytes_uploaded, out.target_location
+                        ),
+                        out.created_gist_id,
+                    )
+                })
+                .map_err(|e| e.to_string())
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            Task::perform(fut, |result| Message::ConfigSyncFinished {
+                is_push: true,
+                result,
+            })
+        } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let result = rt.block_on(fut);
+            self.apply_sync_finished(true, result);
+            Task::none()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_profile_save(&mut self) -> Task<Message> {
         let existing = self
             .profile_editor
             .editing_id
@@ -8736,7 +9606,7 @@ impl AppState {
             Ok(draft) => draft,
             Err(err) => {
                 self.profile_editor.validation_error = Some(err);
-                return;
+                return Task::none();
             }
         };
 
@@ -8751,22 +9621,23 @@ impl AppState {
                     "Termewnal Vault is locked — unlock Vault first before saving secrets"
                         .to_string(),
                 );
-                return;
+                return Task::none();
             }
             for (secret_ref, secret) in secrets {
                 if let Err(err) = self.vault.set_secret(&secret_ref, secret.as_str()) {
                     self.profile_editor.validation_error =
                         Some(format!("Failed storing secret in Vault: {err}"));
-                    return;
+                    return Task::none();
                 }
             }
         }
 
+        let saved_profile = saved.profile.clone();
         let mut next_profiles = self.profiles.clone();
         if let Some(pos) = next_profiles
             .profiles
             .iter()
-            .position(|p| p.id == saved.profile.id)
+            .position(|p| p.id == saved_profile.id)
         {
             next_profiles.profiles[pos] = saved.profile;
         } else {
@@ -8775,16 +9646,81 @@ impl AppState {
 
         if let Err(err) = save_profiles(&self.paths, &next_profiles) {
             self.profile_editor.validation_error = Some(err.to_string());
-            return;
+            return Task::none();
         }
 
+        let forgotten = std::mem::take(&mut self.profile_editor.forgotten_secret_refs);
         self.profiles = next_profiles;
+        self.delete_unreferenced_vault_secrets(forgotten);
+        self.refresh_open_ssh_slots_for_profile(&saved_profile);
         self.last_error = None;
         self.sync_tunnel_telemetry();
         self.profile_editor.close();
+        let auto_sync = self.config.sync.auto_sync_on_save
+            && self.config.sync.provider != SyncProviderKind::None
+            && (!self.config.sync.encrypt_bundle
+                || !self.settings_ui.sync_passphrase_draft().trim().is_empty());
+        if auto_sync {
+            self.trigger_background_auto_sync()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn refresh_open_ssh_slots_for_profile(&mut self, profile: &Profile) {
+        let Some(new_target) = ssh_target_from_profile(profile) else {
+            return;
+        };
+        let matching_ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(&sid, entry)| match entry {
+                SessionEntry::Ssh(slot)
+                    if slot.target.profile_id.as_deref() == Some(profile.id.as_str()) =>
+                {
+                    Some(sid)
+                }
+                _ => None,
+            })
+            .collect();
+        for sid in matching_ids {
+            let Some(SessionEntry::Ssh(slot)) = self.sessions.get(&sid) else {
+                continue;
+            };
+            let cols = slot.cols;
+            let rows = slot.rows;
+            let prev_known_hosts = slot.spec.connect_config.known_hosts_path.clone();
+            let prev_agent_connector = Arc::clone(&slot.spec.agent_connector);
+            let mut new_spec = match self.build_target_spec(&new_target, &profile.name, cols, rows) {
+                Ok(spec) => spec,
+                Err(_) => new_target.to_target_spec_with_hops(
+                    &profile.name,
+                    cols,
+                    rows,
+                    &self.config,
+                    Vec::new(),
+                ),
+            };
+            new_spec.connect_config.known_hosts_path = prev_known_hosts;
+            new_spec.agent_connector = prev_agent_connector;
+            if let Some(SessionEntry::Ssh(slot)) = self.sessions.get_mut(&sid) {
+                slot.title = profile.name.clone();
+                slot.target = new_target.clone();
+                slot.spec = new_spec;
+                slot.status_message =
+                    format_ssh_slot_message(&slot.target, &slot.transport_status);
+            }
+        }
     }
 
     fn apply_profile_delete(&mut self, profile_id: &str) {
+        let removed_refs: BTreeSet<String> = self
+            .profiles
+            .profiles
+            .iter()
+            .filter(|p| p.id == profile_id)
+            .flat_map(Self::collect_profile_secret_refs)
+            .collect();
         let mut next_profiles = self.profiles.clone();
         let before = next_profiles.profiles.len();
         next_profiles.profiles.retain(|p| p.id != profile_id);
@@ -8797,6 +9733,7 @@ impl AppState {
             return;
         }
         self.profiles = next_profiles;
+        self.delete_unreferenced_vault_secrets(removed_refs);
         if self.sftp_state.remove_profile(profile_id) {
             self.save_sftp_state_best_effort();
         }
@@ -8819,6 +9756,9 @@ impl AppState {
         ) {
             Ok(outcome) => {
                 self.profiles = outcome.updated_profiles.clone();
+                if let Ok(qc) = load_quick_commands(&self.paths) {
+                    self.quick_commands = qc;
+                }
                 self.tabby_import.record_outcome(path, &outcome);
                 self.last_error = None;
                 self.sync_tunnel_telemetry();
@@ -8858,6 +9798,46 @@ impl AppState {
     }
 
     fn handle_ssh_event(&mut self, session_id: SessionId, event: SshUiEvent) -> Task<Message> {
+        if session_id == STANDALONE_TUNNEL_PROMPT_SESSION_ID {
+            match event {
+                SshUiEvent::HostKeyPrompt {
+                    prompt, responder, ..
+                } => {
+                    self.ssh_ui
+                        .push_host_key_prompt(STANDALONE_TUNNEL_PROMPT_SESSION_ID, prompt, responder);
+                }
+                SshUiEvent::AuthPrompt {
+                    prompt, responder, ..
+                } => {
+                    self.ssh_ui.push_auth_prompt(
+                        STANDALONE_TUNNEL_PROMPT_SESSION_ID,
+                        prompt,
+                        responder,
+                    );
+                    return operation::focus(crate::ssh_ui::auth_prompt_input_id(
+                        STANDALONE_TUNNEL_PROMPT_SESSION_ID,
+                        0,
+                    ));
+                }
+                SshUiEvent::MitmBlocked { alert, .. } => {
+                    self.last_error = Some(format!(
+                        "HOST KEY VERIFICATION FAILED for {}:{} (known_hosts line {}): expected {}, received {}",
+                        alert.host,
+                        alert.port,
+                        alert.line,
+                        alert.expected_fingerprint,
+                        alert.received_fingerprint
+                    ));
+                    self.ssh_ui.record_mitm_alert(alert);
+                }
+                SshUiEvent::CredentialRemembered { kind, secret, .. } => {
+                    self.persist_remembered_ssh_credential(None, kind, secret);
+                }
+                _ => {}
+            }
+            return Task::none();
+        }
+
         let Some(SessionEntry::Ssh(slot)) = self.sessions.get_mut(&session_id) else {
             return Task::none();
         };
@@ -8868,6 +9848,7 @@ impl AppState {
             | SshUiEvent::Reconnected { generation, .. }
             | SshUiEvent::HostKeyPrompt { generation, .. }
             | SshUiEvent::AuthPrompt { generation, .. }
+            | SshUiEvent::CredentialRemembered { generation, .. }
             | SshUiEvent::MitmBlocked { generation, .. }
             | SshUiEvent::Disconnected { generation, .. } => *generation,
         };
@@ -8893,6 +9874,7 @@ impl AppState {
                 slot.supervisor = supervisor;
                 slot.last_error = None;
                 slot.exited = None;
+                slot.waiting_for_vault_unlock = false;
                 let connected_status = TransportStatus::Connected { latency_ms: None };
                 slot.record_transport_transition(&connected_status, now);
                 slot.transport_status = connected_status;
@@ -9057,6 +10039,11 @@ impl AppState {
                     Task::none()
                 }
             }
+            SshUiEvent::CredentialRemembered { kind, secret, .. } => {
+                let profile_id = slot.target.profile_id.clone();
+                self.persist_remembered_ssh_credential(profile_id.as_deref(), kind, secret);
+                Task::none()
+            }
             SshUiEvent::MitmBlocked { alert, .. } => {
                 slot.mitm_blocked = true;
                 self.sftp_manager.clear_primary_transport(&slot.sftp_key());
@@ -9103,6 +10090,9 @@ impl AppState {
                 slot.status_message = format_ssh_slot_message(&slot.target, &slot.transport_status);
                 self.ssh_ui.clear_session_prompts(session_id);
                 if let Some(err) = error {
+                    let vault_locked = self.vault.requires_unlock()
+                        && err.to_ascii_lowercase().contains("vault is locked");
+                    slot.waiting_for_vault_unlock = vault_locked;
                     slot.last_error = Some(err.clone());
                     slot.status_message = err.clone();
                     if let Some(drawer) = self.sftp_drawers.get_mut(&session_id)
@@ -9113,10 +10103,133 @@ impl AppState {
                         });
                     }
                     self.last_error = Some(err);
+                    if vault_locked {
+                        self.reload_ui.set_vault_error(Some(
+                            "Unlock Vault to connect SSH session".to_string(),
+                        ));
+                    }
                 }
                 self.sync_sftp_status_notice();
                 Task::none()
             }
+        }
+    }
+
+    fn persist_remembered_ssh_credential(
+        &mut self,
+        preferred_profile_id: Option<&str>,
+        kind: RememberedCredentialKind,
+        secret: zeroize::Zeroizing<String>,
+    ) {
+        if self.vault.requires_unlock() {
+            return;
+        }
+        let target_idx = preferred_profile_id
+            .and_then(|pid| {
+                self.profiles
+                    .profiles
+                    .iter()
+                    .position(|p| p.id == pid && match (&p.target, &kind) {
+                        (
+                            ProfileTarget::Ssh { host, username, .. },
+                            RememberedCredentialKind::Password {
+                                host: k_host,
+                                username: k_user,
+                            },
+                        ) => host == k_host && username == k_user,
+                        (
+                            ProfileTarget::Ssh {
+                                auth: SshAuthMethod::PublicKey { .. },
+                                ..
+                            },
+                            RememberedCredentialKind::KeyPassphrase { .. },
+                        ) => true,
+                        _ => false,
+                    })
+            })
+            .or_else(|| {
+                self.profiles.profiles.iter().position(|p| match (&p.target, &kind) {
+                    (
+                        ProfileTarget::Ssh {
+                            host,
+                            username,
+                            auth: SshAuthMethod::Password { .. },
+                            ..
+                        },
+                        RememberedCredentialKind::Password {
+                            host: k_host,
+                            username: k_user,
+                        },
+                    ) => host == k_host && username == k_user,
+                    (
+                        ProfileTarget::Ssh {
+                            auth:
+                                SshAuthMethod::PublicKey {
+                                    key_path: Some(kp), ..
+                                },
+                            ..
+                        },
+                        RememberedCredentialKind::KeyPassphrase { key_path },
+                    ) => kp == key_path,
+                    _ => false,
+                })
+            });
+
+        let Some(idx) = target_idx else {
+            return;
+        };
+        let mut next_profiles = self.profiles.clone();
+        let profile = &mut next_profiles.profiles[idx];
+        let profile_id = profile.id.clone();
+        let mut profiles_dirty = false;
+        let secret_ref = match (&mut profile.target, &kind) {
+            (
+                ProfileTarget::Ssh {
+                    auth: SshAuthMethod::Password { vault_secret_ref },
+                    ..
+                },
+                RememberedCredentialKind::Password { .. },
+            ) => {
+                if let Some(existing) = vault_secret_ref {
+                    existing.clone()
+                } else {
+                    let new_ref = format!("ssh-password-{profile_id}");
+                    *vault_secret_ref = Some(new_ref.clone());
+                    profiles_dirty = true;
+                    new_ref
+                }
+            }
+            (
+                ProfileTarget::Ssh {
+                    auth: SshAuthMethod::PublicKey { vault_secret_ref, .. },
+                    ..
+                },
+                RememberedCredentialKind::KeyPassphrase { .. },
+            ) => {
+                if let Some(existing) = vault_secret_ref {
+                    existing.clone()
+                } else {
+                    let new_ref = format!("ssh-key-{profile_id}");
+                    *vault_secret_ref = Some(new_ref.clone());
+                    profiles_dirty = true;
+                    new_ref
+                }
+            }
+            _ => return,
+        };
+
+        if let Err(err) = self.vault.set_secret(&secret_ref, secret.as_str()) {
+            warn!(error = %err, "failed saving remembered SSH credential into Vault");
+            return;
+        }
+        if profiles_dirty {
+            if let Err(err) = save_profiles(&self.paths, &next_profiles) {
+                warn!(error = %err, "failed saving updated vault_secret_ref to profiles.toml");
+                return;
+            }
+            let updated_profile = next_profiles.profiles[idx].clone();
+            self.profiles = next_profiles;
+            self.refresh_open_ssh_slots_for_profile(&updated_profile);
         }
     }
 
@@ -9161,6 +10274,31 @@ impl AppState {
         }
     }
 
+    fn flush_dirty_search_refresh(&mut self) {
+        if !self.search_refresh_dirty {
+            return;
+        }
+        self.search_refresh_dirty = false;
+        if self.search.open && !self.search.query.is_empty() {
+            let active_buf = self
+                .active_session_id()
+                .and_then(|id| self.sessions.get(&id))
+                .and_then(SessionEntry::buffer)
+                .cloned();
+            self.search
+                .refresh_matches_buffer(active_buf.as_deref(), false);
+            self.last_search_refresh = Some(Instant::now());
+        }
+    }
+
+    fn flush_all_session_loggers(&self) {
+        for entry in self.sessions.values() {
+            if let Some(buf) = entry.buffer() {
+                buf.flush_logging();
+            }
+        }
+    }
+
     fn copy_session_text_to_clipboard(
         &mut self,
         session_id: SessionId,
@@ -9188,17 +10326,50 @@ impl AppState {
         }
     }
 
+    fn broadcast_target_is_inactive(&self, target_id: SessionId) -> bool {
+        match self.sessions.get(&target_id) {
+            Some(SessionEntry::Local(s)) => s.exited.is_some(),
+            Some(SessionEntry::Ssh(s)) => {
+                s.active.is_none()
+                    && !(s.supervisor.is_some()
+                        && matches!(
+                            s.transport_status,
+                            TransportStatus::Connected { .. }
+                                | TransportStatus::Degraded { .. }
+                        ))
+            }
+            Some(SessionEntry::Serial(s)) => {
+                s.active.is_none() || !matches!(s.status(), ProtocolStatus::Connected)
+            }
+            Some(SessionEntry::Telnet(s)) => {
+                s.active.is_none() || !matches!(s.status(), ProtocolStatus::Connected)
+            }
+            None => true,
+        }
+    }
+
     fn dispatch_paste_to_session(&mut self, session_id: SessionId, text: &str) {
-        let Some(buf) = self
-            .sessions
-            .get(&session_id)
-            .and_then(SessionEntry::buffer)
-        else {
-            return;
-        };
-        let bytes = format_paste_bytes(text, buf.is_bracketed_paste());
-        self.clear_selection_if_active(session_id);
-        self.write_bytes_to_session(session_id, &bytes);
+        let targets = self
+            .workspace_for_session_mut(session_id)
+            .map(|ws| ws.input_targets_for_session(session_id))
+            .unwrap_or_else(|| vec![session_id]);
+        let is_broadcast = targets.len() > 1;
+        for target_id in targets {
+            if is_broadcast && self.broadcast_target_is_inactive(target_id) {
+                continue;
+            }
+            let Some(bracketed) = self
+                .sessions
+                .get(&target_id)
+                .and_then(SessionEntry::buffer)
+                .map(|b| b.is_bracketed_paste())
+            else {
+                continue;
+            };
+            let bytes = format_paste_bytes(text, bracketed);
+            self.clear_selection_if_active(target_id);
+            self.write_bytes_to_session(target_id, &bytes);
+        }
     }
 
     fn dispatch_bytes_with_broadcast(&mut self, session_id: SessionId, bytes: &[u8]) {
@@ -9211,29 +10382,8 @@ impl AppState {
             .unwrap_or_else(|| vec![session_id]);
         let is_broadcast = targets.len() > 1;
         for target_id in targets {
-            if is_broadcast {
-                let skip = match self.sessions.get(&target_id) {
-                    Some(SessionEntry::Local(s)) => s.exited.is_some(),
-                    Some(SessionEntry::Ssh(s)) => {
-                        s.active.is_none()
-                            && !(s.supervisor.is_some()
-                                && matches!(
-                                    s.transport_status,
-                                    TransportStatus::Connected { .. }
-                                        | TransportStatus::Degraded { .. }
-                                ))
-                    }
-                    Some(SessionEntry::Serial(s)) => {
-                        s.active.is_none() || !matches!(s.status(), ProtocolStatus::Connected)
-                    }
-                    Some(SessionEntry::Telnet(s)) => {
-                        s.active.is_none() || !matches!(s.status(), ProtocolStatus::Connected)
-                    }
-                    None => true,
-                };
-                if skip {
-                    continue;
-                }
+            if is_broadcast && self.broadcast_target_is_inactive(target_id) {
+                continue;
             }
             self.clear_selection_if_active(target_id);
             self.write_bytes_to_session(target_id, bytes);
@@ -9406,7 +10556,7 @@ impl AppState {
                 !is_quake && !maximized,
             );
             let docked = match tab_pos {
-                TabBarPosition::Bottom => column![content_col, tab_strip]
+                TabBarPosition::Bottom => column![content_col, hairline_h(chrome), tab_strip]
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
@@ -9446,12 +10596,75 @@ impl AppState {
             gated_workspace
         };
 
-        let mut base_col = column![top_header, hairline_h(chrome), workspace_row]
+        let mut base_col = column![top_header, hairline_h(chrome)].width(Length::Fill).height(Length::Fill);
+        if let Some(err) = &self.last_error {
+            let mut short_err: String = err.chars().take(160).collect();
+            if err.chars().count() > 160 {
+                short_err.push_str("...");
+            }
+            let err_banner = container(
+                row![
+                    status_dot(chrome.danger),
+                    text(short_err)
+                        .size(FONT_META)
+                        .color(chrome.text_primary)
+                        .width(Length::Fill),
+                    button(text("Dismiss ×").size(FONT_META))
+                        .padding([2, 8])
+                        .style(pill_button_style(chrome, PillTone::Danger))
+                        .on_press(Message::DismissLastError),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
             .width(Length::Fill)
-            .height(Length::Fill);
+            .style(move |_| container::Style {
+                background: Some(Background::Color(chrome.danger_soft)),
+                border: Border {
+                    color: chrome.danger,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                text_color: Some(chrome.text_primary),
+                ..Default::default()
+            });
+            base_col = base_col.push(err_banner).push(hairline_h(chrome));
+        }
+        base_col = base_col.push(workspace_row);
         if self.config.terminal.show_status_bar {
             let status_snapshot = self.status_bar_snapshot_for_workspace(Some(window_id), ws);
             base_col = base_col.push(render_status_bar_responsive(&status_snapshot, &palette, win_w));
+        } else if let Some(zsid) = self.active_zmodem_session {
+            let notice = self
+                .last_zmodem_notice
+                .as_deref()
+                .unwrap_or("Zmodem transfer active");
+            let pill_bar = container(
+                row![
+                    badge_pill(
+                        notice.to_string(),
+                        chrome.accent,
+                        chrome.accent_soft,
+                        chrome.border_subtle,
+                    ),
+                    space::horizontal(),
+                    button(text("Cancel Zmodem").size(FONT_META))
+                        .padding([3, 8])
+                        .style(tab_bar_button_style(chrome, false, true))
+                        .on_press(Message::CancelZmodem(zsid)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 10])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(chrome.bg_more)),
+                text_color: Some(chrome.text_primary),
+                ..Default::default()
+            });
+            base_col = base_col.push(pill_bar);
         }
 
         let base_layout: Element<'_, Message, Theme, iced::Renderer> = container(
@@ -9464,6 +10677,15 @@ impl AppState {
         .style(move |_theme| container::Style {
             background: Some(Background::Color(chrome.term_bg)),
             text_color: Some(chrome.text_primary),
+            border: if !maximized && !is_quake {
+                iced::Border {
+                    color: chrome.border_subtle,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                }
+            } else {
+                iced::Border::default()
+            },
             ..Default::default()
         })
         .into();
@@ -9472,7 +10694,17 @@ impl AppState {
             .width(Length::Fill)
             .height(Length::Fill);
         if self.search.open {
-            layers = layers.push(search_bar_view_responsive(&self.search, &palette, workspace_w));
+            let search_top = if tab_pos == TabBarPosition::Top {
+                TAB_BAR_HEIGHT + 6.0
+            } else {
+                6.0
+            };
+            layers = layers.push(search_bar_view_responsive_with_offset(
+                &self.search,
+                &palette,
+                workspace_w,
+                search_top,
+            ));
         }
         if let Some(pending) = &self.pending_paste {
             layers = layers.push(paste_confirm_modal_view_responsive(pending, &palette, win_w));
@@ -9527,6 +10759,11 @@ impl AppState {
         ) {
             layers = layers.push(tunnel_modal);
         }
+        if let Some(standalone_prompt) =
+            self.ssh_ui.view_standalone_prompts_responsive(&palette, win_w)
+        {
+            layers = layers.push(standalone_prompt);
+        }
         if let Some(bind_warning) = self
             .tunnel_ui
             .view_public_bind_warning_responsive(&palette, win_w)
@@ -9536,10 +10773,18 @@ impl AppState {
         if let Some(profile_modal) = self.profile_editor.view_responsive(&palette, win_w, win_h) {
             layers = layers.push(profile_modal);
         }
-        if let Some(settings_modal) =
+        if let Some(settings_modal) = self.settings_ui.view_responsive_with_context(
+            &palette,
+            &self.vault,
+            win_w,
+            win_h,
+            Some(&self.paths.config_file()),
+            self.keybinding_resolver
+                .primary_shortcut(KeyAction::OpenSettings)
+                .as_deref(),
             self.settings_ui
-                .view_responsive(&palette, &self.vault, win_w, win_h)
-        {
+                .has_unsaved_changes(self.settings_origin_config.as_ref()),
+        ) {
             layers = layers.push(settings_modal);
         }
         if let Some(qc_modal) =
@@ -9563,6 +10808,16 @@ impl AppState {
         }
         if let Some(zmodem_modal) = self.zmodem_send_ui.view_responsive(&palette, win_w) {
             layers = layers.push(zmodem_modal);
+        }
+        if let Some((zsid, fname, total_bytes)) = &self.pending_zmodem_receive {
+            layers = layers.push(render_zmodem_receive_offer_modal(
+                *zsid,
+                fname,
+                *total_bytes,
+                &self.sftp_download_dir,
+                &palette,
+                win_w,
+            ));
         }
         if self.command_palette.is_open() {
             let items = self.command_palette_items();
@@ -9598,13 +10853,14 @@ impl AppState {
             && !self.workspaces_ui.open
             && !self.protocol_launcher.open
             && self.zmodem_send_ui.session_id.is_none();
-        let intercepted = ShortcutInterceptor::with_keybindings_and_modal(
+        let intercepted = ShortcutInterceptor::with_keybindings_and_overlay_state(
             layers.into(),
             active_tab,
             active_session,
             self.command_palette.is_open(),
             self.settings_ui.capturing_action().is_some(),
             remote_editor_topmost,
+            self.has_modal_open_in_window(window_id),
             Arc::clone(&self.keybinding_resolver),
             self.pending_key_chords.clone(),
         );
@@ -9664,7 +10920,7 @@ impl AppState {
         sidebar_open: bool,
         chrome: ChromePalette,
     ) -> Element<'_, Message, Theme, iced::Renderer> {
-        button(
+        let btn = button(
             container(text("☰").size(15.0).font(ui_font()))
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -9675,8 +10931,17 @@ impl AppState {
         .width(Length::Fixed(40.0))
         .height(Length::Fixed(TAB_BAR_HEIGHT))
         .style(tab_bar_button_style(chrome, sidebar_open, false))
-        .on_press(Message::ToggleSidebar)
-        .into()
+        .on_press(Message::ToggleSidebar);
+        chrome_tooltip(
+            btn,
+            if sidebar_open {
+                "Hide sidebar"
+            } else {
+                "Show sidebar"
+            },
+            iced::widget::tooltip::Position::Bottom,
+            chrome,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9709,23 +10974,14 @@ impl AppState {
                 let tab_accent_opt = tab.color.as_deref().and_then(parse_hex_color);
                 let index_num = idx + 1;
 
-                let mut inner_row = row![]
-                    .spacing(6)
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 4.0,
-                        bottom: 0.0,
-                        left: 10.0,
-                    })
-                    .height(Length::Fill)
-                    .align_y(Alignment::Center);
+                let mut select_row = row![].spacing(6).align_y(Alignment::Center);
 
                 if !hide_index {
                     let index_color = Color {
-                        a: if is_active { 0.55 } else { 0.38 },
+                        a: if is_active { 0.62 } else { 0.48 },
                         ..chrome.text_primary
                     };
-                    inner_row = inner_row.push(
+                    select_row = select_row.push(
                         container(
                             text(format!("{index_num}"))
                                 .size(12.0)
@@ -9738,35 +10994,46 @@ impl AppState {
                 }
 
                 if tab.pinned {
-                    inner_row = inner_row.push(
-                        text("•")
-                            .size(12.0)
-                            .font(ui_font_semibold())
-                            .color(chrome.accent),
-                    );
+                    select_row = select_row.push(status_dot(chrome.accent));
                 }
 
-                inner_row = inner_row.push(
-                    button(
-                        container(
-                            text(label.clone())
-                                .size(13.0)
-                                .font(ui_font())
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .color(if is_active {
-                                    chrome.text_primary
-                                } else {
-                                    chrome.text_muted
-                                }),
-                        )
-                        .width(Length::Fill)
-                        .clip(true),
+                if !is_active && tab.bell_active {
+                    select_row = select_row.push(status_dot(chrome.warning));
+                }
+
+                select_row = select_row.push(
+                    container(
+                        text(label.clone())
+                            .size(13.0)
+                            .font(ui_font())
+                            .wrapping(iced::widget::text::Wrapping::None),
                     )
-                    .padding([0, 2])
                     .width(Length::Fill)
-                    .style(tab_button_style(chrome, is_active))
-                    .on_press(Message::SelectTab(tab.id)),
+                    .clip(true),
                 );
+
+                let mut inner_row = row![
+                    button(select_row)
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 4.0,
+                            bottom: 0.0,
+                            left: 10.0,
+                        })
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(tab_button_style(chrome, is_active))
+                        .on_press(Message::SelectTab(tab.id)),
+                ]
+                .spacing(2)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 4.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .height(Length::Fill)
+                .align_y(Alignment::Center);
 
                 // Tab options ("...") button opening Tabby's tab context menu.
                 let tab_w = if flex_tabs || tier == ViewportTier::Compact {
@@ -9842,12 +11109,11 @@ impl AppState {
                                 .push(space::horizontal().width(Length::FillPortion(empty_pct)));
                         }
                         bar_row.into()
-                    } else if is_active && (tab_accent_opt.is_some() || chrome.is_light) {
-                        let ind_color = tab_accent_opt.unwrap_or(chrome.active_tab_indicator);
+                    } else if is_active && tab_accent_opt.is_none() {
                         container(space::horizontal().height(2))
                             .width(Length::Fill)
                             .style(move |_| container::Style {
-                                background: Some(Background::Color(ind_color)),
+                                background: Some(Background::Color(chrome.active_tab_indicator)),
                                 ..Default::default()
                             })
                             .into()
@@ -9855,7 +11121,7 @@ impl AppState {
                         space::horizontal().height(2).into()
                     };
 
-                // Bottom strip: Tabby 3px `.colorbar` OR 2px `.activity-indicator`
+                // Bottom strip: Tabby 3px `.colorbar` for custom-colored tabs
                 let bottom_strip: Element<'_, Message, Theme, iced::Renderer> =
                     if let Some(c) = tab_accent_opt {
                         container(space::horizontal().height(3))
@@ -9865,22 +11131,6 @@ impl AppState {
                                 ..Default::default()
                             })
                             .into()
-                    } else if !is_active && tab.bell_active {
-                        let act_color = Color {
-                            a: 0.42,
-                            ..chrome.text_primary
-                        };
-                        container(
-                            container(space::horizontal().height(2))
-                                .width(Length::Fill)
-                                .style(move |_| container::Style {
-                                    background: Some(Background::Color(act_color)),
-                                    ..Default::default()
-                                }),
-                        )
-                        .padding([0, 10])
-                        .width(Length::Fill)
-                        .into()
                     } else {
                         space::horizontal().height(2).into()
                     };
@@ -9899,10 +11149,13 @@ impl AppState {
                     Length::Fixed(200.0)
                 };
 
-                let styled_tab = container(tab_col)
+                let mut styled_tab = container(tab_col)
                     .width(tab_width)
                     .height(Length::Fixed(TAB_BAR_HEIGHT))
                     .style(move |_theme| tab_container_style_tinted(chrome, is_active, tab_accent_opt));
+                if flex_tabs && !vertical {
+                    styled_tab = styled_tab.max_width(240.0);
+                }
 
                 let is_dragging_this = matches!(
                     self.drag_drop.active_payload(),
@@ -9946,15 +11199,25 @@ impl AppState {
             .and_then(|w| w.active_tab())
             .is_some_and(|t| t.broadcast_input);
 
-        let new_tab_btn = button(
-            text("+")
-                .size(17.0)
-                .font(ui_font()),
-        )
-        .padding([0, 12])
-        .height(Length::Fixed(TAB_BAR_HEIGHT))
-        .style(tab_bar_button_style(chrome, false, false))
-        .on_press(Message::NewTab);
+        let new_tab_tooltip_pos = if tab_pos == TabBarPosition::Bottom {
+            iced::widget::tooltip::Position::Top
+        } else {
+            iced::widget::tooltip::Position::Bottom
+        };
+        let new_tab_btn = chrome_tooltip(
+            button(
+                text("+")
+                    .size(17.0)
+                    .font(ui_font()),
+            )
+            .padding([0, 12])
+            .height(Length::Fixed(TAB_BAR_HEIGHT))
+            .style(tab_bar_button_style(chrome, false, false))
+            .on_press(Message::NewTab),
+            "New terminal",
+            new_tab_tooltip_pos,
+            chrome,
+        );
 
         let accepting_strip_drag = self.drag_drop.accepts(&DropTarget::TabStripEnd);
         let hovered_strip = matches!(self.drag_drop.hovered_target(), Some(DropTarget::TabStripEnd));
@@ -9965,13 +11228,6 @@ impl AppState {
             for el in tab_elements {
                 vcol = vcol.push(el);
             }
-            vcol = vcol.push(
-                button(text("+ New terminal").size(12.5).font(ui_font()))
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(tab_bar_button_style(chrome, false, false))
-                    .on_press(Message::NewTab),
-            );
             let rail_scroll = DropTargetZone::new(
                 DropZoneKind::TabStripBar {
                     accepting_drag: accepting_strip_drag,
@@ -9985,7 +11241,12 @@ impl AppState {
                     .style(tabby_scrollable_style(chrome))
                     .into(),
             );
-            let rail = column![rail_scroll]
+            let new_tab_footer = button(text("+ New terminal").size(12.5).font(ui_font()))
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::NewTab);
+            let rail = column![rail_scroll, hairline_h(chrome), new_tab_footer]
                 .spacing(0)
                 .width(Length::Fixed(rail_w))
                 .height(Length::Fill);
@@ -9993,7 +11254,7 @@ impl AppState {
             let rail_box = container(rail)
                 .height(Length::Fill)
                 .style(move |_theme| container::Style {
-                    background: Some(Background::Color(chrome.chrome_bg)),
+                    background: Some(Background::Color(chrome.bg_more)),
                     ..Default::default()
                 });
 
@@ -10107,18 +11368,23 @@ impl AppState {
         maximized: bool,
         chrome: ChromePalette,
     ) -> Element<'_, Message, Theme, iced::Renderer> {
-        let settings_btn = button(
-            container(text("⚙").size(15.5).font(ui_font()))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .padding(0)
-        .width(Length::Fixed(44.0))
-        .height(Length::Fixed(TAB_BAR_HEIGHT))
-        .style(tab_bar_button_style(chrome, self.settings_ui.is_open(), false))
-        .on_press(Message::OpenSettingsModal);
+        let settings_btn = chrome_tooltip(
+            button(
+                container(text("⚙").size(15.5).font(ui_font()))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .padding(0)
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(TAB_BAR_HEIGHT))
+            .style(tab_bar_button_style(chrome, self.settings_ui.is_open(), false))
+            .on_press(Message::OpenSettingsModal),
+            "Settings",
+            iced::widget::tooltip::Position::Bottom,
+            chrome,
+        );
 
         let mut controls = row![settings_btn]
             .spacing(0)
@@ -10126,49 +11392,64 @@ impl AppState {
             .align_y(Alignment::Center);
 
         if !is_quake {
-            let min_btn = button(
-                container(WindowControlIcon::new(WindowControlGlyph::Minimize))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            )
-            .padding(0)
-            .width(Length::Fixed(44.0))
-            .height(Length::Fixed(TAB_BAR_HEIGHT))
-            .style(tab_bar_button_style(chrome, false, false))
-            .on_press(Message::WindowMinimize(window_id));
+            let min_btn = chrome_tooltip(
+                button(
+                    container(WindowControlIcon::new(WindowControlGlyph::Minimize))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .padding(0)
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(TAB_BAR_HEIGHT))
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::WindowMinimize(window_id)),
+                "Minimize",
+                iced::widget::tooltip::Position::Bottom,
+                chrome,
+            );
 
             let max_glyph = if maximized {
                 WindowControlGlyph::Restore
             } else {
                 WindowControlGlyph::Maximize
             };
-            let max_btn = button(
-                container(WindowControlIcon::new(max_glyph))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            )
-            .padding(0)
-            .width(Length::Fixed(44.0))
-            .height(Length::Fixed(TAB_BAR_HEIGHT))
-            .style(tab_bar_button_style(chrome, false, false))
-            .on_press(Message::WindowToggleMaximize(window_id));
+            let max_btn = chrome_tooltip(
+                button(
+                    container(WindowControlIcon::new(max_glyph))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .padding(0)
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(TAB_BAR_HEIGHT))
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::WindowToggleMaximize(window_id)),
+                if maximized { "Restore" } else { "Maximize" },
+                iced::widget::tooltip::Position::Bottom,
+                chrome,
+            );
 
-            let close_btn = button(
-                container(text("✕").size(13.0).font(ui_font()))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            )
-            .padding(0)
-            .width(Length::Fixed(46.0))
-            .height(Length::Fixed(TAB_BAR_HEIGHT))
-            .style(tab_bar_close_button_style(chrome))
-            .on_press(Message::CloseRequested(window_id));
+            let close_btn = chrome_tooltip(
+                button(
+                    container(text("✕").size(13.0).font(ui_font()))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .padding(0)
+                .width(Length::Fixed(46.0))
+                .height(Length::Fixed(TAB_BAR_HEIGHT))
+                .style(tab_bar_close_button_style(chrome))
+                .on_press(Message::CloseRequested(window_id)),
+                "Close",
+                iced::widget::tooltip::Position::Bottom,
+                chrome,
+            );
 
             controls = controls.push(min_btn).push(max_btn).push(close_btn);
         }
@@ -10340,6 +11621,7 @@ impl AppState {
         );
         let content = match self.sessions.get(&session_id) {
             Some(SessionEntry::Local(session)) => {
+                let display_offset = session.snapshot.display_offset;
                 let viewport = TerminalViewport::with_focus(
                     session.id,
                     Arc::clone(&session.snapshot),
@@ -10348,11 +11630,13 @@ impl AppState {
                     active_match,
                     terminal_focused,
                 );
-                self.wrap_viewport_copy_feedback(session.id, viewport, &pane_palette)
+                self.wrap_viewport_copy_feedback(session.id, display_offset, viewport, &pane_palette)
             }
             Some(SessionEntry::Ssh(slot)) => {
+                let display_offset = slot.snapshot.display_offset;
                 let viewport = self.wrap_viewport_copy_feedback(
                     slot.id,
+                    display_offset,
                     TerminalViewport::with_focus(
                         slot.id,
                         Arc::clone(&slot.snapshot),
@@ -10551,18 +11835,20 @@ impl AppState {
                             .as_deref()
                             .or_else(|| drawer.session_label());
                         let chrome_drawer = ChromePalette::from_palette(&palette);
+                        let ext_hover = self.drag_drop.external_file_hover.is_some();
                         if drawer.is_docked_open() {
                             let panel_w = SftpDrawerDock::clamped_panel_width(
                                 drawer.width(),
                                 pane_avail_w,
                             );
-                            let panel = render_sftp_panel(
+                            let panel = render_sftp_panel_with_drop_hover(
                                 slot.id,
                                 drawer,
                                 &self.sftp_state,
                                 bookmark_key,
                                 has_connected_ssh,
                                 panel_w,
+                                ext_hover,
                                 &palette,
                             );
                             SftpDrawerDock::new(
@@ -10576,13 +11862,14 @@ impl AppState {
                             let overlay_w = (pane_avail_w - 16.0)
                                 .clamp(220.0, 420.0)
                                 .min(pane_avail_w.max(120.0));
-                            let overlay_panel = render_sftp_panel(
+                            let overlay_panel = render_sftp_panel_with_drop_hover(
                                 slot.id,
                                 drawer,
                                 &self.sftp_state,
                                 bookmark_key,
                                 has_connected_ssh,
                                 overlay_w,
+                                ext_hover,
                                 &palette,
                             );
                             let panel_box = iced::widget::opaque(
@@ -10631,8 +11918,10 @@ impl AppState {
                 pane_col.push(below_bar).into()
             }
             Some(SessionEntry::Serial(slot)) => {
+                let display_offset = slot.snapshot.display_offset;
                 let viewport = self.wrap_viewport_copy_feedback(
                     slot.id,
+                    display_offset,
                     TerminalViewport::with_focus(
                         slot.id,
                         Arc::clone(&slot.snapshot),
@@ -10711,75 +12000,81 @@ impl AppState {
                         chrome.success_soft,
                         Color::TRANSPARENT,
                     ));
+                } else if let Some(err) = slot.last_error() {
+                    serial_row =
+                        serial_row.push(text(err.to_string()).size(FONT_META).color(chrome.danger));
                 }
+                serial_row = serial_row.padding(0);
+                let left_serial = serial_row
+                    .push(
+                        button(text("Text").size(FONT_META))
+                            .padding([3, 8])
+                            .style(tab_bar_button_style(
+                                chrome,
+                                slot.config.input_mode == SerialInputMode::Text,
+                                false,
+                            ))
+                            .on_press(Message::SerialSetInputMode {
+                                session_id: slot.id,
+                                mode: SerialInputMode::Text,
+                            }),
+                    )
+                    .push(
+                        button(text("Readline").size(FONT_META))
+                            .padding([3, 8])
+                            .style(tab_bar_button_style(
+                                chrome,
+                                slot.config.input_mode == SerialInputMode::Readline,
+                                false,
+                            ))
+                            .on_press(Message::SerialSetInputMode {
+                                session_id: slot.id,
+                                mode: SerialInputMode::Readline,
+                            }),
+                    )
+                    .push(
+                        button(text("HexOut").size(FONT_META))
+                            .padding([3, 8])
+                            .style(tab_bar_button_style(
+                                chrome,
+                                slot.config.output_mode == SerialOutputMode::Hexdump,
+                                false,
+                            ))
+                            .on_press(Message::SerialSetOutputMode {
+                                session_id: slot.id,
+                                mode: if slot.config.output_mode == SerialOutputMode::Hexdump {
+                                    SerialOutputMode::Text
+                                } else {
+                                    SerialOutputMode::Hexdump
+                                },
+                            }),
+                    )
+                    .push(
+                        iced::widget::text_input("AA 55 0D", &slot.hex_draft)
+                            .on_input(move |v| Message::SerialHexDraftChanged {
+                                session_id: slot.id,
+                                value: v,
+                            })
+                            .on_submit(Message::SerialSendHex(slot.id))
+                            .font(mono_font())
+                            .size(FONT_META)
+                            .padding([3, 7])
+                            .style(styled_input_style(chrome))
+                            .width(Length::Fixed(104.0)),
+                    )
+                    .push(
+                        button(text("Send Hex").size(FONT_META))
+                            .padding([3, 8])
+                            .style(tab_bar_button_style(chrome, false, false))
+                            .on_press(Message::SerialSendHex(slot.id)),
+                    )
+                    .wrap()
+                    .vertical_spacing(4);
                 let bar = container(
-                    serial_row
-                        .push(
-                            button(text("Text").size(FONT_META))
-                                .padding([3, 8])
-                                .style(tab_bar_button_style(
-                                    chrome,
-                                    slot.config.input_mode == SerialInputMode::Text,
-                                    false,
-                                ))
-                                .on_press(Message::SerialSetInputMode {
-                                    session_id: slot.id,
-                                    mode: SerialInputMode::Text,
-                                }),
-                        )
-                        .push(
-                            button(text("Readline").size(FONT_META))
-                                .padding([3, 8])
-                                .style(tab_bar_button_style(
-                                    chrome,
-                                    slot.config.input_mode == SerialInputMode::Readline,
-                                    false,
-                                ))
-                                .on_press(Message::SerialSetInputMode {
-                                    session_id: slot.id,
-                                    mode: SerialInputMode::Readline,
-                                }),
-                        )
-                        .push(
-                            button(text("HexOut").size(FONT_META))
-                                .padding([3, 8])
-                                .style(tab_bar_button_style(
-                                    chrome,
-                                    slot.config.output_mode == SerialOutputMode::Hexdump,
-                                    false,
-                                ))
-                                .on_press(Message::SerialSetOutputMode {
-                                    session_id: slot.id,
-                                    mode: if slot.config.output_mode == SerialOutputMode::Hexdump {
-                                        SerialOutputMode::Text
-                                    } else {
-                                        SerialOutputMode::Hexdump
-                                    },
-                                }),
-                        )
-                        .push(
-                            iced::widget::text_input("AA 55 0D", &slot.hex_draft)
-                                .on_input(move |v| Message::SerialHexDraftChanged {
-                                    session_id: slot.id,
-                                    value: v,
-                                })
-                                .on_submit(Message::SerialSendHex(slot.id))
-                                .font(mono_font())
-                                .size(FONT_META)
-                                .padding([3, 7])
-                                .style(styled_input_style(chrome))
-                                .width(Length::Fixed(104.0)),
-                        )
-                        .push(
-                            button(text("Send Hex").size(FONT_META))
-                                .padding([3, 8])
-                                .style(tab_bar_button_style(chrome, false, false))
-                                .on_press(Message::SerialSendHex(slot.id)),
-                        )
-                        .push(space::horizontal())
-                        .push(conn_btn)
-                        .wrap()
-                        .vertical_spacing(4),
+                    row![container(left_serial).width(Length::Fill), conn_btn]
+                        .spacing(8)
+                        .padding([4, 10])
+                        .align_y(Alignment::Center),
                 )
                 .width(Length::Fill)
                 .style(move |_| container::Style {
@@ -10798,8 +12093,10 @@ impl AppState {
                     .into()
             }
             Some(SessionEntry::Telnet(slot)) => {
+                let display_offset = slot.snapshot.display_offset;
                 let viewport = self.wrap_viewport_copy_feedback(
                     slot.id,
+                    display_offset,
                     TerminalViewport::with_focus(
                         slot.id,
                         Arc::clone(&slot.snapshot),
@@ -10838,7 +12135,6 @@ impl AppState {
                     .color(chrome.text_secondary),
                 ]
                 .spacing(8)
-                .padding([4, 10])
                 .align_y(Alignment::Center);
                 if is_auto_reconnecting {
                     let badge_label = match slot.reconnect_attempt() {
@@ -10862,18 +12158,31 @@ impl AppState {
                         chrome.success_soft,
                         Color::TRANSPARENT,
                     ));
+                } else if let Some(err) = slot.last_error() {
+                    bar_row =
+                        bar_row.push(text(err.to_string()).size(FONT_META).color(chrome.danger));
                 }
-                bar_row = bar_row.push(space::horizontal());
-                if matches!(status, ProtocolStatus::Disconnected) {
-                    bar_row = bar_row.push(
-                        button(text("Reconnect").size(FONT_META).font(ui_font_medium()))
-                            .padding([3, 8])
-                            .style(tab_bar_button_style(chrome, true, false))
-                            .on_press(Message::TelnetReconnect(slot.id)),
-                    );
-                }
-                let bar = container(bar_row.wrap().vertical_spacing(4))
-                    .width(Length::Fill)
+                let tel_btn = if matches!(status, ProtocolStatus::Disconnected) {
+                    button(text("Reconnect").size(FONT_META).font(ui_font_medium()))
+                        .padding([3, 8])
+                        .style(tab_bar_button_style(chrome, true, false))
+                        .on_press(Message::TelnetReconnect(slot.id))
+                } else {
+                    button(text("Disconnect").size(FONT_META))
+                        .padding([3, 8])
+                        .style(tab_bar_button_style(chrome, false, true))
+                        .on_press(Message::TelnetDisconnect(slot.id))
+                };
+                let bar = container(
+                    row![
+                        container(bar_row.wrap().vertical_spacing(4)).width(Length::Fill),
+                        tel_btn,
+                    ]
+                    .spacing(8)
+                    .padding([4, 10])
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
                     .style(move |_| container::Style {
                         background: Some(Background::Color(chrome.bg_more)),
                         border: Border {
@@ -10889,10 +12198,27 @@ impl AppState {
                     .height(Length::Fill)
                     .into()
             }
-            None => container("Missing terminal session")
+            None => {
+                let missing_chrome = ChromePalette::from_palette(&pane_palette);
+                container(
+                    column![
+                        text("Session unavailable")
+                            .size(FONT_SUBHEAD)
+                            .font(ui_font_medium())
+                            .color(missing_chrome.text_secondary),
+                        text("This pane's terminal session has closed.")
+                            .size(FONT_META)
+                            .color(missing_chrome.text_muted),
+                    ]
+                    .spacing(4)
+                    .align_x(Alignment::Center),
+                )
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into(),
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
+            }
         };
 
         let pane_chrome = ChromePalette::from_palette(&pane_palette);
@@ -10917,20 +12243,37 @@ impl AppState {
     fn wrap_viewport_copy_feedback<'a>(
         &self,
         session_id: SessionId,
+        display_offset: usize,
         viewport: Element<'a, Message, Theme, iced::Renderer>,
         palette: &ThemePalette,
     ) -> Element<'a, Message, Theme, iced::Renderer> {
-        if !self.is_copy_feedback_visible(session_id) {
+        let copied = self.is_copy_feedback_visible(session_id);
+        if !copied && display_offset == 0 {
             return viewport;
         }
         let chrome = ChromePalette::from_palette(palette);
-        let pill = badge_pill(
-            "Copied",
-            chrome.success,
-            chrome.bg_more,
-            chrome.border_subtle,
-        );
-        let overlay = container(pill)
+        let mut badges = row![].spacing(6).align_y(Alignment::Center);
+        if display_offset > 0 {
+            badges = badges.push(
+                button(
+                    text(format!("↑ {display_offset} lines · Bottom"))
+                        .size(FONT_META)
+                        .font(ui_font_medium()),
+                )
+                .padding([3, 9])
+                .style(pill_button_style(chrome, PillTone::Subtle))
+                .on_press(Message::ScrollToBottom(session_id)),
+            );
+        }
+        if copied {
+            badges = badges.push(badge_pill(
+                "Copied",
+                chrome.success,
+                chrome.bg_more,
+                chrome.border_subtle,
+            ));
+        }
+        let overlay = container(badges)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
@@ -10984,7 +12327,15 @@ impl AppState {
         window_height: f32,
     ) -> Element<'_, Message, Theme, iced::Renderer> {
         let chrome = ChromePalette::from_palette(palette);
-        let col_w = (workspace_width - 32.0).clamp(220.0, 400.0);
+        let col_w = (workspace_width - 32.0).min(400.0).max(160.0);
+        let sc_new_tab = self.keybinding_resolver.primary_shortcut(KeyAction::NewTab);
+        let sc_settings = self.keybinding_resolver.primary_shortcut(KeyAction::OpenSettings);
+        let sc_sidebar = self.keybinding_resolver.primary_shortcut(KeyAction::ToggleSidebar);
+        let sc_palette = self
+            .keybinding_resolver
+            .primary_shortcut(KeyAction::ToggleCommandPalette);
+        let sc_split = self.keybinding_resolver.primary_shortcut(KeyAction::SplitVertical);
+        let sc_sftp = self.keybinding_resolver.primary_shortcut(KeyAction::ToggleSftpDrawer);
 
         // Matches Tabby's `start-page` (`startPage.component.pug` / `.scss`):
         // centered thin title, flat `.list-group` primary actions, recent saved profiles,
@@ -11004,7 +12355,7 @@ impl AppState {
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
-        let action_row = |label: &'static str, hint: Option<&'static str>, msg: Message| {
+        let action_row = |label: &'static str, hint: Option<&str>, msg: Message| {
             let mut inner = row![
                 text(label).size(FONT_BODY).color(chrome.text_primary),
                 space::horizontal(),
@@ -11012,7 +12363,7 @@ impl AppState {
             .align_y(Alignment::Center)
             .width(Length::Fill);
             if let Some(h) = hint {
-                inner = inner.push(keycap_pill(h, chrome));
+                inner = inner.push(keycap_pill(h.to_string(), chrome));
             }
             button(inner)
                 .width(Length::Fill)
@@ -11022,7 +12373,7 @@ impl AppState {
         };
 
         let mut list_group = column![
-            action_row("Open a new terminal", Some("Ctrl+Shift+T"), Message::NewTab),
+            action_row("Open a new terminal", sc_new_tab.as_deref(), Message::NewTab),
             hairline_h(chrome),
             action_row("New SSH connection", None, Message::OpenQuickConnectPalette),
             hairline_h(chrome),
@@ -11032,7 +12383,7 @@ impl AppState {
             hairline_h(chrome),
             action_row("New profile", None, Message::OpenNewProfileModal),
             hairline_h(chrome),
-            action_row("Settings", Some("Ctrl+,"), Message::OpenSettingsModal),
+            action_row("Settings", sc_settings.as_deref(), Message::OpenSettingsModal),
         ]
         .width(Length::Fill);
 
@@ -11040,13 +12391,13 @@ impl AppState {
             button(
                 row![
                     status_dot(dot_color),
-                    text(label).size(FONT_META).color(chrome.text_primary),
+                    text(label).size(FONT_META),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .padding([5, 10])
-            .style(tab_bar_button_style(chrome, false, false))
+            .style(pill_button_style(chrome, PillTone::Subtle))
             .on_press(msg)
         };
 
@@ -11177,25 +12528,25 @@ impl AppState {
 
         let footer_bg = chrome.bg_more;
 
+        let mut footer_hints = row![].spacing(8).align_y(Alignment::Center);
+        for (shortcut, label) in [
+            (sc_sidebar, "Sidebar"),
+            (sc_palette, "Commands"),
+            (sc_split, "Split"),
+            (sc_sftp, "SFTP+"),
+            (sc_settings, "Settings"),
+        ] {
+            if let Some(sc) = shortcut {
+                footer_hints = footer_hints.push(keycap_pill(sc, chrome));
+                footer_hints = footer_hints.push(
+                    text(label).size(FONT_META).color(chrome.text_muted),
+                );
+            }
+        }
+
         let footer = container(
             row![
-                row![
-                    keycap_pill("Ctrl+Shift+S", chrome),
-                    text("Sidebar").size(FONT_META).color(chrome.text_muted),
-                    keycap_pill("Ctrl+K", chrome),
-                    text("Commands").size(FONT_META).color(chrome.text_muted),
-                    keycap_pill("Ctrl+Shift+D", chrome),
-                    text("Split").size(FONT_META).color(chrome.text_muted),
-                    keycap_pill("Ctrl+Shift+E", chrome),
-                    text("SFTP+").size(FONT_META).color(chrome.text_muted),
-                    keycap_pill("Ctrl+,", chrome),
-                    text("Settings").size(FONT_META).color(chrome.text_muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .wrap()
-                .vertical_spacing(4),
-                space::horizontal(),
+                container(footer_hints.wrap().vertical_spacing(4)).width(Length::Fill),
                 text(format!("Version: {}", env!("CARGO_PKG_VERSION")))
                     .size(FONT_META)
                     .color(chrome.text_muted),
@@ -11336,12 +12687,22 @@ impl AppState {
             ))
         });
 
+        let visible_stats_sids: BTreeSet<SessionId> = self
+            .window_workspaces
+            .values()
+            .filter_map(|w| w.workspace.active_tab())
+            .flat_map(|t| t.root.session_ids())
+            .collect();
+
         let server_stats_subs =
             self.config
                 .terminal
                 .show_server_stats
                 .then(|| {
                     self.sessions.iter().filter_map(|(&session_id, entry)| {
+                        if !visible_stats_sids.contains(&session_id) {
+                            return None;
+                        }
                         let SessionEntry::Ssh(slot) = entry else {
                             return None;
                         };
@@ -11396,6 +12757,9 @@ impl AppState {
             .terminal
             .cursor_blink
             .then(|| iced::time::every(Duration::from_millis(530)).map(|_| Message::CursorBlinkTick));
+
+        let search_refresh_tick = (self.search.open && self.search_refresh_dirty)
+            .then(|| iced::time::every(Duration::from_millis(150)).map(|_| Message::SearchRefreshTick));
 
         let transfer_sub = Subscription::run_with(
             TransferSubKey {
@@ -11494,6 +12858,7 @@ impl AppState {
             .into_iter()
             .chain(vault_tick)
             .chain(blink_tick)
+            .chain(search_refresh_tick)
             .chain(reconnect_notice_tick)
             .chain(drag_scroll_tick)
             .chain(copy_feedback_tick)
@@ -11551,6 +12916,28 @@ impl AppState {
             }
         }
         password.zeroize();
+    }
+
+    fn retry_sessions_waiting_for_vault(&mut self) -> Task<Message> {
+        let retry_sids: Vec<SessionId> = self
+            .sessions
+            .iter_mut()
+            .filter_map(|(&sid, entry)| match entry {
+                SessionEntry::Ssh(slot) if slot.waiting_for_vault_unlock => {
+                    slot.waiting_for_vault_unlock = false;
+                    slot.active.is_none().then_some(sid)
+                }
+                _ => None,
+            })
+            .collect();
+        if retry_sids.is_empty() {
+            return Task::none();
+        }
+        let tasks: Vec<Task<Message>> = retry_sids
+            .into_iter()
+            .map(|sid| self.start_ssh_connect(sid))
+            .collect();
+        Task::batch(tasks)
     }
 
     /// Returns the active window's workspace tab and split-pane layout state.
@@ -11817,6 +13204,7 @@ impl AppState {
             || self.workspaces_ui.open
             || self.protocol_launcher.open
             || self.zmodem_send_ui.session_id.is_some()
+            || self.pending_zmodem_receive.is_some()
             || !matches!(self.close_guard, CloseGuardState::Idle)
     }
 
@@ -12004,6 +13392,8 @@ impl AppState {
             sftp_notice,
             last_error: self.last_error.clone(),
             zmodem_notice: self.last_zmodem_notice.clone(),
+            zmodem_active_session: self.active_zmodem_session,
+            is_logging: active_sid.is_some_and(|sid| self.is_session_logging(sid)),
         }
     }
 
@@ -12420,10 +13810,13 @@ impl AppState {
         for drawer in self.sftp_drawers.values_mut() {
             drawer.set_download_dir(dir.clone());
         }
-        let existing_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
-        for sid in existing_ids {
-            if let Some(buf) = self.sessions.get(&sid).and_then(SessionEntry::buffer).cloned() {
-                self.attach_zmodem_controller(sid, &buf);
+        self.sync_zmodem_download_dir(&dir);
+    }
+
+    fn sync_zmodem_download_dir(&mut self, dir: &Path) {
+        for ctrl in self.zmodem_controllers.values() {
+            if let Ok(mut guard) = ctrl.engine.lock() {
+                guard.set_download_dir(dir);
             }
         }
     }
@@ -12519,6 +13912,13 @@ impl AppState {
     /// Returns the Zmodem send picker modal state.
     pub fn zmodem_send_ui(&self) -> &ZmodemSendUiState {
         &self.zmodem_send_ui
+    }
+
+    /// Returns the pending Zmodem receive offer (`session_id`, `file_name`, `total_bytes`), if any.
+    pub fn pending_zmodem_receive_offer(&self) -> Option<(SessionId, &str, Option<u64>)> {
+        self.pending_zmodem_receive
+            .as_ref()
+            .map(|(sid, name, total)| (*sid, name.as_str(), *total))
     }
 
     /// Returns the latest Zmodem transfer status notice, if any.
@@ -12880,6 +14280,7 @@ impl AppState {
             for drawer in self.sftp_drawers.values_mut() {
                 drawer.set_download_dir(dir.clone());
             }
+            self.sync_zmodem_download_dir(&dir);
         }
     }
 
@@ -12986,6 +14387,59 @@ impl AppState {
         self.set_sftp_drawer_open(next)
     }
 
+    fn toggle_transfer_drawer(&mut self) -> Task<Message> {
+        let Some(sid) = self.active_ssh_session_id() else {
+            return Task::none();
+        };
+        let drawer = self.ensure_session_sftp_drawer(sid);
+        if drawer.is_open() {
+            self.set_sftp_drawer_open_for_session(Some(sid), false)
+        } else {
+            drawer.plus.transfers_panel_open = true;
+            self.set_sftp_drawer_open_for_session(Some(sid), true)
+        }
+    }
+
+    fn dirty_remote_editor_session_in(&self, sids: &[SessionId]) -> Option<SessionId> {
+        sids.iter().copied().find(|sid| {
+            self.sftp_drawers.get(sid).is_some_and(|drawer| {
+                matches!(
+                    drawer.plus.modal,
+                    SftpModalState::FileViewer {
+                        editable: true,
+                        dirty: true,
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
+    fn focus_dirty_remote_editor(
+        &mut self,
+        window_scope: Option<window::Id>,
+        session_id: SessionId,
+    ) -> Task<Message> {
+        if let Some(wid) = window_scope.or_else(|| {
+            self.window_workspaces
+                .iter()
+                .find_map(|(&wid, w)| w.workspace.contains_session(session_id).then_some(wid))
+        }) {
+            self.active_window = Some(wid);
+        }
+        if let Some(ws) = self.workspace_for_session_mut(session_id) {
+            ws.focus_session(session_id);
+        }
+        let geometry_eligible = self.is_session_sftp_dock_eligible(session_id);
+        let drawer = self.ensure_session_sftp_drawer(session_id);
+        drawer.set_open_with_eligibility(true, geometry_eligible);
+        if let SftpModalState::FileViewer { content, .. } = &mut drawer.plus.modal {
+            content.pending_confirm = Some(UnsavedConfirmAction::CloseModal);
+        }
+        self.sync_status_bar_drawer_open();
+        Task::none()
+    }
+
     fn toggle_sftp_drawer_for_session(&mut self, session_id: SessionId) -> Task<Message> {
         if self
             .sessions
@@ -13040,22 +14494,6 @@ impl AppState {
                 .current_path()
                 .to_string();
             return self.sftp_refresh_task(sid, path);
-        }
-        Task::none()
-    }
-
-    fn active_ssh_endpoint(&self) -> Option<(SessionId, SftpEndpoint)> {
-        let sid = self.active_ssh_session_id()?;
-        let endpoint = self.ssh_endpoint_for(sid)?;
-        Some((sid, endpoint))
-    }
-
-    fn refresh_open_sftp_after_transfer(&mut self) -> Task<Message> {
-        if let Some((sid, _)) = self.active_ssh_endpoint()
-            && !self.sftp_drawer().is_loading()
-        {
-            let remote_path = self.sftp_drawer().current_path().to_string();
-            return self.sftp_refresh_task(sid, remote_path);
         }
         Task::none()
     }
@@ -13194,53 +14632,68 @@ impl AppState {
                         |wid| self.has_modal_open_in_window(wid),
                     )
                     || self.ssh_ui.session_has_blocking_prompt(session_id);
-                if !drawer.is_open() || !drawer.is_panel_focused() || session_modal_blocked {
+                if !drawer.is_open()
+                    || !drawer.is_panel_focused()
+                    || drawer.plus.remote.text_input_focused
+                    || session_modal_blocked
+                {
                     return Task::none();
                 }
                 self.execute_sftp_action(session_id, action)
             }
             Message::SftpSessionPathInputChanged(session_id, value) => {
                 self.focus_sftp_session(session_id);
-                self.ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
-                    .path_input = value;
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.text_input_focused = true;
+                remote.path_input = value;
+                Task::none()
+            }
+            Message::SftpSessionBeginEditPath(session_id) => {
+                self.focus_sftp_session(session_id);
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.editing_path = true;
+                remote.text_input_focused = true;
+                remote.path_input = remote.current_path.clone();
+                focus_and_select_input(sftp_remote_path_input_id(session_id))
+            }
+            Message::SftpSessionCancelEditPath(session_id) => {
+                self.focus_sftp_session(session_id);
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.editing_path = false;
+                remote.text_input_focused = false;
+                remote.path_input = remote.current_path.clone();
                 Task::none()
             }
             Message::SftpSessionNavigateSubmitted(session_id) => {
                 self.focus_sftp_session(session_id);
-                let target = self
-                    .ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
-                    .path_input
-                    .clone();
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.editing_path = false;
+                remote.text_input_focused = false;
+                let target = remote.path_input.clone();
                 self.sftp_navigate_remote(session_id, target)
             }
             Message::SftpSessionNavigateTo { session_id, path } => {
                 self.focus_sftp_session(session_id);
+                self.ensure_session_sftp_drawer(session_id)
+                    .plus
+                    .remote
+                    .text_input_focused = false;
                 self.sftp_navigate_remote(session_id, path)
             }
             Message::SftpSessionBack(session_id) => {
                 self.focus_sftp_session(session_id);
-                let Some(path) = self
-                    .ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
-                    .step_back()
-                else {
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.text_input_focused = false;
+                let Some(path) = remote.step_back() else {
                     return Task::none();
                 };
                 self.sftp_navigate_remote(session_id, path)
             }
             Message::SftpSessionForward(session_id) => {
                 self.focus_sftp_session(session_id);
-                let Some(path) = self
-                    .ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
-                    .step_forward()
-                else {
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.text_input_focused = false;
+                let Some(path) = remote.step_forward() else {
                     return Task::none();
                 };
                 self.sftp_navigate_remote(session_id, path)
@@ -13248,24 +14701,23 @@ impl AppState {
             Message::SftpSessionUp(session_id) => {
                 self.focus_sftp_session(session_id);
                 let drawer = self.ensure_session_sftp_drawer(session_id);
+                drawer.plus.remote.text_input_focused = false;
                 drawer.plus.remote.navigating_history = false;
                 let parent = parent_remote_path(drawer.current_path());
                 self.sftp_navigate_remote(session_id, parent)
             }
             Message::SftpSessionRefresh(session_id) => {
                 self.focus_sftp_session(session_id);
-                let current = self
-                    .ensure_session_sftp_drawer(session_id)
-                    .current_path()
-                    .to_string();
+                let drawer = self.ensure_session_sftp_drawer(session_id);
+                drawer.plus.remote.text_input_focused = false;
+                let current = drawer.current_path().to_string();
                 self.sftp_navigate_remote(session_id, current)
             }
             Message::SftpSessionHome(session_id) => {
                 self.focus_sftp_session(session_id);
-                let target = self
-                    .ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.text_input_focused = false;
+                let target = remote
                     .home_path
                     .clone()
                     .unwrap_or_else(|| ".".to_string());
@@ -13281,6 +14733,7 @@ impl AppState {
                 self.focus_sftp_session(session_id);
                 let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
                 remote.filter_open = !remote.filter_open;
+                remote.text_input_focused = remote.filter_open;
                 if !remote.filter_open {
                     remote.filter_query.clear();
                 }
@@ -13288,10 +14741,9 @@ impl AppState {
             }
             Message::SftpSessionFilterChanged(session_id, q) => {
                 self.focus_sftp_session(session_id);
-                self.ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
-                    .filter_query = q;
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.text_input_focused = true;
+                remote.filter_query = q;
                 Task::none()
             }
             Message::SftpSessionToggleBookmarks(session_id) => {
@@ -13347,10 +14799,9 @@ impl AppState {
             }
             Message::SftpSessionSortBy(session_id, col) => {
                 self.focus_sftp_session(session_id);
-                self.ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .remote
-                    .toggle_sort(col);
+                let remote = &mut self.ensure_session_sftp_drawer(session_id).plus.remote;
+                remote.text_input_focused = false;
+                remote.toggle_sort(col);
                 Task::none()
             }
             Message::SftpSessionRowClicked {
@@ -13359,10 +14810,9 @@ impl AppState {
                 ctrl_held,
             } => {
                 self.focus_sftp_session(session_id);
-                let double_click = self
-                    .ensure_session_sftp_drawer(session_id)
-                    .plus
-                    .handle_row_click(&path, ctrl_held);
+                let drawer = self.ensure_session_sftp_drawer(session_id);
+                drawer.plus.remote.text_input_focused = false;
+                let double_click = drawer.plus.handle_row_click(&path, ctrl_held);
                 if !double_click {
                     return Task::none();
                 }
@@ -13377,10 +14827,73 @@ impl AppState {
                 let Some(entry) = clicked_entry else {
                     return Task::none();
                 };
-                if entry.is_dir {
-                    return self.sftp_navigate_remote(session_id, entry.full_path);
+                self.activate_sftp_entry(session_id, entry, false)
+            }
+            Message::SftpSessionShiftClickEntry { session_id, path } => {
+                self.focus_sftp_session(session_id);
+                let ordered_paths: Vec<String> = self
+                    .sftp_drawers
+                    .get(&session_id)
+                    .map(|d| {
+                        visible_remote_entries(d)
+                            .into_iter()
+                            .map(|e| e.full_path)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let drawer = self.ensure_session_sftp_drawer(session_id);
+                drawer.plus.context_menu.close();
+                drawer.plus.remote.text_input_focused = false;
+                drawer.plus.remote.select_range_to(&ordered_paths, &path);
+                Task::none()
+            }
+            Message::SftpSessionStepSelection { session_id, delta } => {
+                let ordered_paths: Vec<String> = self
+                    .sftp_drawers
+                    .get(&session_id)
+                    .map(|d| {
+                        visible_remote_entries(d)
+                            .into_iter()
+                            .map(|e| e.full_path)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let total = ordered_paths.len();
+                let next_idx = {
+                    let drawer = self.ensure_session_sftp_drawer(session_id);
+                    drawer.plus.remote.step_selection(&ordered_paths, delta)
+                };
+                if let Some(idx) = next_idx {
+                    let y = if total <= 1 {
+                        0.0
+                    } else {
+                        (idx as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+                    };
+                    return operation::snap_to(
+                        sftp_file_list_id(session_id),
+                        scrollable::RelativeOffset { x: 0.0, y },
+                    );
                 }
-                self.execute_sftp_action(session_id, SftpContextActionKind::Download)
+                Task::none()
+            }
+            Message::SftpSessionActivateSelected(session_id) => {
+                let selected_entry = self.sftp_drawers.get(&session_id).and_then(|d| {
+                    let visible = visible_remote_entries(d);
+                    d.plus
+                        .remote
+                        .last_anchor_path
+                        .as_ref()
+                        .and_then(|anchor| visible.iter().find(|e| &e.full_path == anchor).cloned())
+                        .or_else(|| {
+                            visible
+                                .into_iter()
+                                .find(|e| d.plus.remote.selected_paths.contains(&e.full_path))
+                        })
+                });
+                let Some(entry) = selected_entry else {
+                    return Task::none();
+                };
+                self.activate_sftp_entry(session_id, entry, true)
             }
             Message::SftpSessionOpenContextMenu {
                 session_id,
@@ -13394,6 +14907,7 @@ impl AppState {
                 }
                 self.focus_sftp_session(session_id);
                 let drawer = self.ensure_session_sftp_drawer(session_id);
+                drawer.plus.remote.text_input_focused = false;
                 if let Some(ref p) = target_path
                     && !drawer.plus.remote.selected_paths.contains(p)
                 {
@@ -13426,10 +14940,11 @@ impl AppState {
                 self.ensure_session_sftp_drawer(session_id)
                     .plus
                     .transfers_panel_open = true;
-                for path in paths {
-                    self.enqueue_sftp_upload(session_id, path);
-                }
-                Task::none()
+                let tasks: Vec<Task<Message>> = paths
+                    .into_iter()
+                    .map(|path| self.enqueue_sftp_upload(session_id, path))
+                    .collect();
+                Task::batch(tasks)
             }
             Message::SftpSessionDownloadToPicked {
                 session_id,
@@ -13566,6 +15081,8 @@ impl AppState {
                 }
                 Task::none()
             }
+            Message::SftpOpenWithSelectNext => self.step_open_with_selection(1),
+            Message::SftpOpenWithSelectPrev => self.step_open_with_selection(-1),
             Message::SftpOpenWithConfirm => {
                 let Some(session_id) = self.sftp_session_for_modal() else {
                     return Task::none();
@@ -13667,8 +15184,9 @@ impl AppState {
                 }
                 Task::none()
             }
-            Message::SftpOpenWithCheckWatchedFiles => {
-                self.check_watched_open_with_files();
+            Message::SftpOpenWithCheckWatchedFiles => self.check_watched_open_with_files(),
+            Message::SftpOpenWithWatchedHashes(outcomes) => {
+                self.apply_watched_file_hashes(outcomes);
                 Task::none()
             }
             Message::SftpOpenWithUploadNow {
@@ -13714,8 +15232,19 @@ impl AppState {
                 session_id,
                 watch_id,
             } => {
+                let mut removed_paths = Vec::new();
                 if let Some(drawer) = self.sftp_drawers.get_mut(&session_id) {
-                    drawer.plus.watched_files.retain(|w| w.id != watch_id);
+                    drawer.plus.watched_files.retain(|w| {
+                        if w.id == watch_id {
+                            removed_paths.push(w.local_path.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                for path in removed_paths {
+                    cleanup_open_with_staging_path(&self.sftp_open_temp_dir, &path);
                 }
                 Task::none()
             }
@@ -13733,6 +15262,95 @@ impl AppState {
                     return Task::none();
                 };
                 self.execute_sftp_action(session_id, action)
+            }
+            Message::SftpConfirmDelete(session_id) => {
+                let entries = {
+                    let Some(drawer) = self.sftp_drawers.get_mut(&session_id) else {
+                        return Task::none();
+                    };
+                    let SftpModalState::ConfirmDelete { entries } =
+                        std::mem::replace(&mut drawer.plus.modal, SftpModalState::None)
+                    else {
+                        return Task::none();
+                    };
+                    entries
+                };
+                if entries.is_empty() {
+                    return Task::none();
+                }
+                let Some(endpoint) = self.ssh_endpoint_for(session_id) else {
+                    self.ensure_session_sftp_drawer(session_id)
+                        .set_browser_error(Some(
+                            "Connect an SSH Session before deleting remote items.".to_string(),
+                        ));
+                    return Task::none();
+                };
+                let manager = self.sftp_manager.clone();
+                Task::perform(
+                    async move {
+                        for entry in &entries {
+                            if entry.is_dir && !entry.is_symlink {
+                                manager
+                                    .remove_dir_recursive(&endpoint, &entry.full_path)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            } else {
+                                manager
+                                    .remove_file(&endpoint, &entry.full_path)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        Ok(())
+                    },
+                    move |result| Message::SftpMutationResult { session_id, result },
+                )
+            }
+            Message::SftpDismissTransferNotice(session_id) => {
+                if let Some(drawer) = self.sftp_drawers.get_mut(&session_id) {
+                    drawer.set_last_transfer_notice(None);
+                }
+                Task::none()
+            }
+            Message::SftpSymlinkStatResult {
+                session_id,
+                path,
+                is_dir,
+            } => {
+                if is_dir {
+                    return self.sftp_navigate_remote(session_id, path);
+                }
+                let entry_name = self
+                    .sftp_drawers
+                    .get(&session_id)
+                    .and_then(|d| {
+                        visible_remote_entries(d)
+                            .into_iter()
+                            .find(|e| e.full_path == path)
+                            .map(|e| e.name)
+                    })
+                    .unwrap_or_else(|| {
+                        path.rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("download.bin")
+                            .to_string()
+                    });
+                let dest_dir = self.sftp_download_dir.clone();
+                self.enqueue_sftp_download_to_dir_for(session_id, path, entry_name, false, dest_dir)
+            }
+            Message::SftpPropertiesReadLinkResult {
+                session_id,
+                path,
+                target,
+            } => {
+                if let Some(drawer) = self.sftp_drawers.get_mut(&session_id)
+                    && let SftpModalState::Properties { entry, .. } = &mut drawer.plus.modal
+                    && entry.full_path == path
+                {
+                    entry.symlink_target = target;
+                }
+                Task::none()
             }
             Message::SftpDismissModal(target) => {
                 if let Some(sid) = target.or_else(|| self.sftp_session_for_modal())
@@ -14068,6 +15686,52 @@ impl AppState {
                 };
                 self.save_sftp_modal_file(session_id, false)
             }
+            Message::SftpModalDownloadCurrentFile(session_id) => {
+                let target = match &self.ensure_session_sftp_drawer(session_id).plus.modal {
+                    SftpModalState::FileViewer {
+                        path, file_name, ..
+                    } => Some((path.clone(), file_name.clone())),
+                    _ => None,
+                };
+                let Some((remote_path, file_name)) = target else {
+                    return Task::none();
+                };
+                self.ensure_session_sftp_drawer(session_id).plus.modal = SftpModalState::None;
+                let dest_dir = self.sftp_download_dir.clone();
+                self.enqueue_sftp_download_to_dir_for(
+                    session_id,
+                    remote_path,
+                    file_name,
+                    false,
+                    dest_dir,
+                )
+            }
+            Message::SftpModalOpenWithCurrentFile(session_id) => {
+                let entry = {
+                    let drawer = self.ensure_session_sftp_drawer(session_id);
+                    match &drawer.plus.modal {
+                        SftpModalState::FileViewer {
+                            path, file_name, ..
+                        } => drawer
+                            .entries()
+                            .iter()
+                            .find(|e| e.path == *path)
+                            .map(FileBrowserEntry::from_remote)
+                            .unwrap_or_else(|| FileBrowserEntry {
+                                name: file_name.clone(),
+                                full_path: path.clone(),
+                                is_dir: false,
+                                is_symlink: false,
+                                symlink_target: None,
+                                size: 0,
+                                modified_unix_secs: None,
+                                permissions: None,
+                            }),
+                        _ => return Task::none(),
+                    }
+                };
+                self.open_with_for_entry(session_id, entry)
+            }
             Message::SftpModalReloadFile => {
                 let Some(session_id) = self.sftp_session_for_modal() else {
                     return Task::none();
@@ -14095,9 +15759,13 @@ impl AppState {
                     return Task::none();
                 };
                 if let SftpModalState::FileViewer {
-                    editable, loading, ..
+                    editable,
+                    loading,
+                    load_failed,
+                    ..
                 } = &mut self.ensure_session_sftp_drawer(session_id).plus.modal
                     && !*loading
+                    && !*load_failed
                 {
                     *editable = true;
                     return operation::focus(remote_editor_id());
@@ -14373,6 +16041,7 @@ impl AppState {
                 if let SftpModalState::FileViewer {
                     path,
                     loading,
+                    load_failed,
                     dirty,
                     error,
                     content,
@@ -14383,12 +16052,14 @@ impl AppState {
                     *loading = false;
                     match result {
                         Ok(text) => {
+                            *load_failed = false;
                             content.load_remote_text(&text);
                             *dirty = content.is_dirty();
                             *error = None;
                             recovered_ok = true;
                         }
                         Err(err) => {
+                            *load_failed = true;
                             if is_sftp_connection_error_message(&err) {
                                 reconnect_err = Some(err.clone());
                             }
@@ -14470,6 +16141,7 @@ impl AppState {
     ) -> Task<Message> {
         self.focus_sftp_session(session_id);
         let drawer = self.ensure_session_sftp_drawer(session_id);
+        drawer.plus.remote.text_input_focused = false;
         drawer.plus.context_menu.close();
 
         let visible = visible_remote_entries(drawer);
@@ -14534,42 +16206,8 @@ impl AppState {
                 if selected.len() != 1 {
                     return Task::none();
                 }
-                if self.ssh_endpoint_for(session_id).is_none() {
-                    self.ensure_session_sftp_drawer(session_id)
-                        .set_browser_error(Some(
-                            "Connect an SSH Session before opening remote items.".to_string(),
-                        ));
-                    return Task::none();
-                }
                 let entry = selected.into_iter().next().unwrap();
-                let remote_path = entry.full_path.clone();
-                let entry_for_scan = entry.clone();
-                let provider = Arc::clone(&self.app_catalog_provider);
-                self.ensure_session_sftp_drawer(session_id).plus.modal = SftpModalState::OpenWith {
-                    entry,
-                    loading: true,
-                    search_query: String::new(),
-                    apps: Vec::new(),
-                    selected_launch_path: None,
-                    last_clicked: None,
-                    error: None,
-                };
-                let focus_task = iced::widget::operation::focus(iced::widget::Id::new(
-                    "sftp-plus-modal-input",
-                ));
-                let load_task = Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || (provider)(&entry_for_scan))
-                            .await
-                            .unwrap_or_default()
-                    },
-                    move |apps| Message::SftpOpenWithAppsLoaded {
-                        session_id,
-                        remote_path,
-                        apps,
-                    },
-                );
-                Task::batch([focus_task, load_task])
+                self.open_with_for_entry(session_id, entry)
             }
             SftpContextActionKind::Copy | SftpContextActionKind::Cut => {
                 if selected.is_empty() {
@@ -14613,33 +16251,16 @@ impl AppState {
                 if selected.is_empty() {
                     return Task::none();
                 }
-                let Some(endpoint) = self.ssh_endpoint_for(session_id) else {
+                if self.ssh_endpoint_for(session_id).is_none() {
                     self.ensure_session_sftp_drawer(session_id)
                         .set_browser_error(Some(
                             "Connect an SSH Session before deleting remote items.".to_string(),
                         ));
                     return Task::none();
-                };
-                let manager = self.sftp_manager.clone();
-                Task::perform(
-                    async move {
-                        for entry in &selected {
-                            if entry.is_dir && !entry.is_symlink {
-                                manager
-                                    .remove_dir_recursive(&endpoint, &entry.full_path)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                            } else {
-                                manager
-                                    .remove_file(&endpoint, &entry.full_path)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                            }
-                        }
-                        Ok(())
-                    },
-                    move |result| Message::SftpMutationResult { session_id, result },
-                )
+                }
+                self.ensure_session_sftp_drawer(session_id).plus.modal =
+                    SftpModalState::ConfirmDelete { entries: selected };
+                Task::none()
             }
             SftpContextActionKind::EditPermissions => {
                 if selected.is_empty() {
@@ -14668,12 +16289,26 @@ impl AppState {
                     selected.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
                 let extra_selected = selected.len().saturating_sub(1);
                 let entry = selected.into_iter().next().unwrap();
+                let needs_readlink = entry.is_symlink && entry.symlink_target.is_none();
+                let target_path = entry.full_path.clone();
                 self.ensure_session_sftp_drawer(session_id).plus.modal =
                     SftpModalState::Properties {
                         entry,
                         extra_selected,
                         total_selected_bytes,
                     };
+                if needs_readlink && let Some(endpoint) = self.ssh_endpoint_for(session_id) {
+                    let manager = self.sftp_manager.clone();
+                    let readlink_path = target_path.clone();
+                    return Task::perform(
+                        async move { manager.read_link(&endpoint, &readlink_path).await.ok() },
+                        move |target| Message::SftpPropertiesReadLinkResult {
+                            session_id,
+                            path: target_path,
+                            target,
+                        },
+                    );
+                }
                 Task::none()
             }
             SftpContextActionKind::NewFolder | SftpContextActionKind::NewFile => {
@@ -14795,6 +16430,42 @@ impl AppState {
         )
     }
 
+    fn activate_sftp_entry(
+        &mut self,
+        session_id: SessionId,
+        entry: FileBrowserEntry,
+        open_viewer_for_file: bool,
+    ) -> Task<Message> {
+        if entry.is_symlink && !entry.is_dir {
+            if let Some(endpoint) = self.ssh_endpoint_for(session_id) {
+                let manager = self.sftp_manager.clone();
+                let stat_path = entry.full_path.clone();
+                return Task::perform(
+                    async move {
+                        manager
+                            .stat(&endpoint, &stat_path)
+                            .await
+                            .is_ok_and(|meta| meta.kind == RemoteEntryKind::Dir)
+                    },
+                    move |is_dir| Message::SftpSymlinkStatResult {
+                        session_id,
+                        path: entry.full_path,
+                        is_dir,
+                    },
+                );
+            }
+            return Task::none();
+        }
+        if entry.is_dir {
+            return self.sftp_navigate_remote(session_id, entry.full_path);
+        }
+        if open_viewer_for_file {
+            self.open_sftp_file_viewer(session_id, entry, false)
+        } else {
+            self.execute_sftp_action(session_id, SftpContextActionKind::Download)
+        }
+    }
+
     fn open_sftp_file_viewer(
         &mut self,
         session_id: SessionId,
@@ -14817,6 +16488,7 @@ impl AppState {
             file_name: entry.name,
             editable,
             loading: true,
+            load_failed: false,
             saving: false,
             dirty: false,
             close_after_save: false,
@@ -15002,12 +16674,54 @@ impl AppState {
         Task::none()
     }
 
+    fn open_with_for_entry(
+        &mut self,
+        session_id: SessionId,
+        entry: FileBrowserEntry,
+    ) -> Task<Message> {
+        if self.ssh_endpoint_for(session_id).is_none() {
+            self.ensure_session_sftp_drawer(session_id)
+                .set_browser_error(Some(
+                    "Connect an SSH Session before opening remote items.".to_string(),
+                ));
+            return Task::none();
+        }
+        let remote_path = entry.full_path.clone();
+        let entry_for_scan = entry.clone();
+        let provider = Arc::clone(&self.app_catalog_provider);
+        self.ensure_session_sftp_drawer(session_id).plus.modal = SftpModalState::OpenWith {
+            entry,
+            loading: true,
+            search_query: String::new(),
+            apps: Vec::new(),
+            selected_launch_path: None,
+            last_clicked: None,
+            error: None,
+        };
+        let focus_task = iced::widget::operation::focus(iced::widget::Id::new(
+            "sftp-plus-modal-input",
+        ));
+        let load_task = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || (provider)(&entry_for_scan))
+                    .await
+                    .unwrap_or_default()
+            },
+            move |apps| Message::SftpOpenWithAppsLoaded {
+                session_id,
+                remote_path,
+                apps,
+            },
+        );
+        Task::batch([focus_task, load_task])
+    }
+
     fn save_sftp_modal_file(
         &mut self,
         session_id: SessionId,
         close_after: bool,
     ) -> Task<Message> {
-        let (path, editable, loading, saving) = match &self
+        let (path, editable, loading, load_failed, saving) = match &self
             .ensure_session_sftp_drawer(session_id)
             .plus
             .modal
@@ -15016,12 +16730,13 @@ impl AppState {
                 path,
                 editable,
                 loading,
+                load_failed,
                 saving,
                 ..
-            } => (path.clone(), *editable, *loading, *saving),
+            } => (path.clone(), *editable, *loading, *load_failed, *saving),
             _ => return Task::none(),
         };
-        if !editable || loading || saving {
+        if !editable || loading || load_failed || saving {
             return Task::none();
         }
         let Some(endpoint) = self.ssh_endpoint_for(session_id) else {
@@ -15077,6 +16792,7 @@ impl AppState {
             path,
             editable,
             loading,
+            load_failed,
             saving,
             error,
             content,
@@ -15090,6 +16806,7 @@ impl AppState {
             content.restore_line_after_reload = Some(cur_line);
             content.pending_confirm = None;
             *loading = true;
+            *load_failed = false;
             *error = None;
             (path.clone(), *editable)
         } else {
@@ -15131,6 +16848,20 @@ impl AppState {
                 ));
             return Task::none();
         };
+        if let Err(err) = fs::create_dir_all(&self.sftp_open_temp_dir) {
+            let msg = format!(
+                "Failed to create staging root {}: {err}",
+                self.sftp_open_temp_dir.display()
+            );
+            self.ensure_session_sftp_drawer(session_id)
+                .set_browser_error(Some(msg));
+            return Task::none();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.sftp_open_temp_dir, fs::Permissions::from_mode(0o700));
+        }
         let seq = self.next_open_with_seq;
         self.next_open_with_seq = self.next_open_with_seq.wrapping_add(1);
         let stage_dir = self
@@ -15144,8 +16875,16 @@ impl AppState {
                 )));
             return Task::none();
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700));
+        }
         let local_target = stage_dir.join(&entry.name);
         self.reset_transfer_conflict_override_if_idle();
+        self.ensure_session_sftp_drawer(session_id)
+            .plus
+            .transfers_panel_open = true;
 
         if entry.is_dir {
             let queue = self.transfer_queue.clone();
@@ -15194,16 +16933,32 @@ impl AppState {
         local_target: &Path,
     ) {
         if let Err(err) = (self.app_opener)(app_path, local_target) {
+            cleanup_open_with_staging_path(&self.sftp_open_temp_dir, local_target);
             self.ensure_session_sftp_drawer(session_id)
                 .set_browser_error(Some(err));
             return;
         }
         let watch_id = self.next_open_with_seq;
         self.next_open_with_seq = self.next_open_with_seq.wrapping_add(1);
+        let sftp_open_temp_dir = self.sftp_open_temp_dir.clone();
         let drawer = self.ensure_session_sftp_drawer(session_id);
         drawer.set_browser_error(None);
 
         if !entry.is_dir {
+            let mut old_paths = Vec::new();
+            drawer.plus.watched_files.retain(|w| {
+                if w.remote_path == entry.full_path {
+                    if w.local_path != local_target {
+                        old_paths.push(w.local_path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            for old in old_paths {
+                cleanup_open_with_staging_path(&sftp_open_temp_dir, &old);
+            }
             let initial_hash = hash_file_bytes(local_target).unwrap_or(0);
             let app_name = display_name_for_app_path(app_path);
             drawer.plus.watched_files.push(WatchedRemoteFile {
@@ -15227,7 +16982,7 @@ impl AppState {
 
     fn process_open_with_transfer_updates(&mut self, snap: &TransferQueueSnapshot) -> Vec<SessionId> {
         let mut ready_to_launch = Vec::new();
-        let mut failures: Vec<(SessionId, String)> = Vec::new();
+        let mut failures: Vec<(SessionId, PathBuf, String)> = Vec::new();
         let mut remaining = Vec::with_capacity(self.pending_open_with.len());
 
         for mut pending in std::mem::take(&mut self.pending_open_with) {
@@ -15257,7 +17012,7 @@ impl AppState {
                 }
             }
             if let Some(err) = failed_reason {
-                failures.push((pending.session_id, err));
+                failures.push((pending.session_id, pending.local_target, err));
             } else if pending.completed_ids.len() == pending.transfer_ids.len() {
                 ready_to_launch.push(pending);
             } else {
@@ -15266,7 +17021,8 @@ impl AppState {
         }
         self.pending_open_with = remaining;
 
-        for (sid, err) in failures {
+        for (sid, local_target, err) in failures {
+            cleanup_open_with_staging_path(&self.sftp_open_temp_dir, &local_target);
             self.ensure_session_sftp_drawer(sid)
                 .set_browser_error(Some(err));
         }
@@ -15338,23 +17094,70 @@ impl AppState {
         completed_upload_sessions
     }
 
-    fn check_watched_open_with_files(&mut self) {
-        let mut to_auto_upload = Vec::new();
-        for (&sid, drawer) in &mut self.sftp_drawers {
-            for w in &mut drawer.plus.watched_files {
+    fn check_watched_open_with_files(&mut self) -> Task<Message> {
+        const INLINE_HASH_MAX_BYTES: u64 = 256 * 1024;
+        let mut inline_outcomes = Vec::new();
+        let mut async_targets = Vec::new();
+        for (&sid, drawer) in &self.sftp_drawers {
+            for w in &drawer.plus.watched_files {
                 if w.pending_upload_id.is_some() {
                     continue;
                 }
-                let Ok(cur_hash) = hash_file_bytes(&w.local_path) else {
-                    continue;
-                };
-                if cur_hash != w.last_synced_hash {
-                    w.pending_local_change = true;
-                    w.upload_failed = false;
-                    w.status_note = Some("Modified locally".to_string());
-                    if w.auto_upload {
-                        to_auto_upload.push((sid, w.id));
-                    }
+                let size = fs::metadata(&w.local_path).map(|m| m.len()).ok();
+                if size.is_some_and(|len| len > INLINE_HASH_MAX_BYTES) {
+                    async_targets.push((sid, w.id, w.local_path.clone()));
+                } else {
+                    inline_outcomes.push((sid, w.id, hash_file_bytes(&w.local_path).ok()));
+                }
+            }
+        }
+        if !inline_outcomes.is_empty() {
+            self.apply_watched_file_hashes(inline_outcomes);
+        }
+        if async_targets.is_empty() {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    async_targets
+                        .into_iter()
+                        .map(|(sid, id, path)| (sid, id, hash_file_bytes(&path).ok()))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::SftpOpenWithWatchedHashes,
+        )
+    }
+
+    fn apply_watched_file_hashes(&mut self, outcomes: Vec<(SessionId, u64, Option<u64>)>) {
+        let mut to_auto_upload = Vec::new();
+        for (sid, watch_id, hash_res) in outcomes {
+            let Some(cur_hash) = hash_res else {
+                continue;
+            };
+            let Some(drawer) = self.sftp_drawers.get_mut(&sid) else {
+                continue;
+            };
+            let Some(w) = drawer
+                .plus
+                .watched_files
+                .iter_mut()
+                .find(|w| w.id == watch_id)
+            else {
+                continue;
+            };
+            if w.pending_upload_id.is_some() {
+                continue;
+            }
+            if cur_hash != w.last_synced_hash {
+                w.pending_local_change = true;
+                w.upload_failed = false;
+                w.status_note = Some("Modified locally".to_string());
+                if w.auto_upload {
+                    to_auto_upload.push((sid, w.id));
                 }
             }
         }
@@ -15506,10 +17309,10 @@ impl AppState {
         }
     }
 
-    fn enqueue_sftp_upload(&mut self, session_id: SessionId, local_path: PathBuf) {
+    fn enqueue_sftp_upload(&mut self, session_id: SessionId, local_path: PathBuf) -> Task<Message> {
         let endpoint = {
             let Some(SessionEntry::Ssh(slot)) = self.sessions.get(&session_id) else {
-                return;
+                return Task::none();
             };
             slot.sftp_endpoint(&self.vault)
         };
@@ -15528,6 +17331,24 @@ impl AppState {
         } else {
             join_remote_path(&remote_dir, &file_name)
         };
+        if local_path.is_dir() {
+            self.ensure_session_sftp_drawer(session_id)
+                .plus
+                .transfers_panel_open = true;
+            let queue = self.transfer_queue.clone();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        queue
+                            .enqueue_upload_path(endpoint, local_path, remote_path)
+                            .map_err(|err| err.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("upload walk task failed: {err}")))
+                },
+                move |result| Message::SftpSessionDirEnqueueResult { session_id, result },
+            );
+        }
         match self
             .transfer_queue
             .enqueue_upload_path(endpoint, local_path, remote_path)
@@ -15547,6 +17368,7 @@ impl AppState {
                     .set_browser_error(Some(err.to_string()));
             }
         }
+        Task::none()
     }
 
     fn handle_dir_enqueue_result(
@@ -15582,6 +17404,176 @@ impl AppState {
         }
     }
 
+    fn step_open_with_selection(&mut self, delta: isize) -> Task<Message> {
+        let Some(session_id) = self.sftp_session_for_modal() else {
+            return Task::none();
+        };
+        let drawer = self.ensure_session_sftp_drawer(session_id);
+        let SftpModalState::OpenWith {
+            loading,
+            search_query,
+            apps,
+            selected_launch_path,
+            last_clicked,
+            ..
+        } = &mut drawer.plus.modal
+        else {
+            return Task::none();
+        };
+        if *loading {
+            return Task::none();
+        }
+        let filtered = filter_installed_apps(apps, search_query);
+        if filtered.is_empty() {
+            return Task::none();
+        }
+        // Preserve display ordering: recommended/default apps first, then others.
+        let mut ordered: Vec<&InstalledApp> = filtered
+            .iter()
+            .copied()
+            .filter(|a| a.is_default || a.is_recommended)
+            .collect();
+        ordered.extend(
+            filtered
+                .iter()
+                .copied()
+                .filter(|a| !a.is_default && !a.is_recommended),
+        );
+        let total = ordered.len();
+        let cur_idx = selected_launch_path
+            .as_ref()
+            .and_then(|sel| ordered.iter().position(|a| &a.launch_path == sel));
+        let next_idx = match cur_idx {
+            Some(cur) => {
+                if delta >= 0 {
+                    (cur + 1) % total
+                } else {
+                    (cur + total - 1) % total
+                }
+            }
+            None => {
+                if delta < 0 {
+                    total.saturating_sub(1)
+                } else {
+                    0
+                }
+            }
+        };
+        *selected_launch_path = Some(ordered[next_idx].launch_path.clone());
+        *last_clicked = None;
+        let y = if total <= 1 {
+            0.0
+        } else {
+            (next_idx as f32 / (total - 1) as f32).clamp(0.0, 1.0)
+        };
+        operation::snap_to(
+            sftp_open_with_list_id(),
+            scrollable::RelativeOffset { x: 0.0, y },
+        )
+    }
+
+    fn handle_window_nav_key(&mut self, nav_key: WindowNavKey) -> Task<Message> {
+        if let Some(sid) = self.sftp_session_for_modal()
+            && matches!(
+                self.sftp_drawers.get(&sid).map(|d| &d.plus.modal),
+                Some(SftpModalState::OpenWith { .. })
+            )
+        {
+            return match nav_key {
+                WindowNavKey::ArrowUp => self.step_open_with_selection(-1),
+                WindowNavKey::ArrowDown => self.step_open_with_selection(1),
+                WindowNavKey::Enter => self.update(Message::SftpOpenWithConfirm),
+                WindowNavKey::Backspace => Task::none(),
+            };
+        }
+        let Some(sid) = self.active_ssh_session_id() else {
+            return Task::none();
+        };
+        let session_modal_blocked = self
+            .window_workspaces
+            .iter()
+            .find_map(|(&wid, w)| w.workspace.contains_session(sid).then_some(wid))
+            .map_or_else(
+                || self.has_modal_open(),
+                |wid| self.has_modal_open_in_window(wid),
+            )
+            || self.ssh_ui.session_has_blocking_prompt(sid);
+        let Some(drawer) = self.sftp_drawers.get(&sid) else {
+            return Task::none();
+        };
+        if !drawer.is_open()
+            || !drawer.is_panel_focused()
+            || drawer.plus.remote.text_input_focused
+            || session_modal_blocked
+        {
+            return Task::none();
+        }
+        let cur_path = drawer.current_path().to_string();
+        match nav_key {
+            WindowNavKey::ArrowUp => self.update(Message::SftpSessionStepSelection {
+                session_id: sid,
+                delta: -1,
+            }),
+            WindowNavKey::ArrowDown => self.update(Message::SftpSessionStepSelection {
+                session_id: sid,
+                delta: 1,
+            }),
+            WindowNavKey::Enter => self.update(Message::SftpSessionActivateSelected(sid)),
+            WindowNavKey::Backspace => {
+                if !cur_path.is_empty() && cur_path != "/" {
+                    self.update(Message::SftpSessionUp(sid))
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    fn apply_bulk_transfer_action(&mut self, action: BulkTransferAction) {
+        let active_sid = self.active_ssh_session_id();
+        let session_key = active_sid.and_then(|sid| {
+            self.sessions
+                .get(&sid)
+                .and_then(SessionEntry::as_ssh)
+                .map(SshSessionSlot::sftp_key)
+        });
+        let snap = self.transfer_queue.snapshot();
+        for item in snap.transfers {
+            let belongs = match active_sid {
+                Some(sid) => Self::transfer_belongs_to_session(
+                    &self.transfer_sessions,
+                    &item,
+                    sid,
+                    session_key.as_ref(),
+                ),
+                None => true,
+            };
+            if !belongs {
+                continue;
+            }
+            match action {
+                BulkTransferAction::PauseAll
+                    if matches!(item.status, TransferStatus::Queued | TransferStatus::InProgress) =>
+                {
+                    self.transfer_queue.pause(item.id);
+                }
+                BulkTransferAction::ResumeAll if matches!(item.status, TransferStatus::Paused) => {
+                    self.transfer_queue.resume(item.id);
+                }
+                BulkTransferAction::RetryFailed
+                    if matches!(
+                        item.status,
+                        TransferStatus::Failed { .. } | TransferStatus::Cancelled
+                    ) =>
+                {
+                    self.transfer_queue.retry(item.id);
+                }
+                _ => {}
+            }
+        }
+        self.sync_transfer_telemetry();
+    }
+
     fn clear_finished_transfers_for_active_drawer(&mut self) {
         if let Some(sid) = self.active_ssh_session_id() {
             let session_key = self
@@ -15611,6 +17603,9 @@ impl AppState {
             for id in &matching_ids {
                 self.transfer_sessions.remove(id);
             }
+            if let Some(drawer) = self.sftp_drawers.get_mut(&sid) {
+                drawer.set_last_transfer_notice(None);
+            }
         } else {
             self.transfer_queue.clear_finished();
             let remaining: BTreeSet<TransferId> = self
@@ -15621,6 +17616,7 @@ impl AppState {
                 .map(|t| t.id)
                 .collect();
             self.transfer_sessions.retain(|id, _| remaining.contains(id));
+            self.sftp_fallback_drawer.set_last_transfer_notice(None);
         }
         self.sync_transfer_telemetry();
     }
@@ -15933,18 +17929,18 @@ impl AppState {
             })
         });
 
-        let was_running = if let Some(ref eid) = editing_id {
+        let (was_running, teardown_barrier) = if let Some(ref eid) = editing_id {
             let running = self
                 .tunnel_manager
                 .snapshot()
                 .tunnels
                 .iter()
                 .any(|t| t.id == *eid && t.state.is_running());
-            self.tunnel_manager.remove_tunnel(eid);
+            let (_, barrier) = self.tunnel_manager.remove_tunnel_with_barrier(eid);
             self.tunnel_ui.remove_ad_hoc(eid);
-            running
+            (running, Some(barrier))
         } else {
-            false
+            (false, None)
         };
 
         let mut profiles_dirty = false;
@@ -15991,7 +17987,20 @@ impl AppState {
         }
 
         if start_after_save {
-            self.start_tunnel_rule(rule, profile_id, session_id)
+            if let Some(barrier) = teardown_barrier {
+                Task::perform(
+                    async move {
+                        barrier.await;
+                    },
+                    move |_| Message::StartTunnelAfterTeardown {
+                        rule: rule.clone(),
+                        profile_id: profile_id.clone(),
+                        session_id,
+                    },
+                )
+            } else {
+                self.start_tunnel_rule(rule, profile_id, session_id)
+            }
         } else {
             self.sync_tunnel_telemetry();
             Task::none()
@@ -16080,7 +18089,33 @@ impl AppState {
                     return Task::none();
                 }
             } else if let Some(sid) = existing.session_id {
-                return self.reconnect_ssh_session(SessionId(sid));
+                let sid = SessionId(sid);
+                let session_connected = self
+                    .sessions
+                    .get(&sid)
+                    .and_then(SessionEntry::as_ssh)
+                    .is_some_and(|slot| {
+                        slot.supervisor.is_some()
+                            && matches!(slot.transport_status, TransportStatus::Connected { .. })
+                    });
+                if session_connected
+                    && let Some((rule, profile_id, def_sid)) = self.find_tunnel_definition(tunnel_id)
+                {
+                    let manager = self.tunnel_manager.clone();
+                    let tid = tunnel_id.to_string();
+                    let target_sid = def_sid.or(Some(sid));
+                    return Task::perform(
+                        async move {
+                            let _ = manager.stop_tunnel_async(&tid).await;
+                        },
+                        move |_| Message::StartTunnelAfterTeardown {
+                            rule: rule.clone(),
+                            profile_id: profile_id.clone(),
+                            session_id: target_sid,
+                        },
+                    );
+                }
+                return self.reconnect_ssh_session(sid);
             }
         }
         self.toggle_tunnel(tunnel_id)
@@ -16187,11 +18222,13 @@ impl AppState {
                 target_spec.connect_config,
                 self.known_hosts_override.as_ref(),
             );
+            let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+            let interaction = standalone_tunnel_interaction_handler(events_tx);
             let standalone_spec = StandaloneTransportSpec::new(
                 connect_config,
                 target_spec.supervisor_config,
                 Some(Arc::clone(&self.vault) as Arc<dyn SecretStore>),
-                Arc::new(RejectAllInteractionHandler),
+                interaction,
                 target_spec.agent_connector,
             );
 
@@ -16205,8 +18242,22 @@ impl AppState {
                 }
             };
             let task = spawn_or_task(fut, self.tunnel_manager.clone());
+            let prompt_task = Task::stream(iced::stream::channel(16, async move |mut output| {
+                while let Some(event) = events_rx.recv().await {
+                    if output
+                        .send(Message::SshEvent {
+                            session_id: STANDALONE_TUNNEL_PROMPT_SESSION_ID,
+                            event,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
             self.sync_tunnel_telemetry();
-            return task;
+            return Task::batch([task, prompt_task]);
         }
 
         let target_slot = session_id
@@ -16379,6 +18430,13 @@ fn window_shortcut_event(
     status: event::Status,
     window_id: window::Id,
 ) -> Option<Message> {
+    if let Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) = event {
+        return Some(Message::InWindow {
+            window_id,
+            inner: Box::new(Message::SearchModifiersShift(mods.shift())),
+        });
+    }
+
     if status == event::Status::Captured {
         return None;
     }
@@ -16442,6 +18500,18 @@ fn window_shortcut_event(
         }
         Key::Named(Named::Delete) if modifiers.is_empty() => {
             Some(Message::SftpShortcut(SftpContextActionKind::Delete))
+        }
+        Key::Named(Named::ArrowUp) if modifiers.is_empty() => {
+            Some(Message::WindowNavKeyPressed(WindowNavKey::ArrowUp))
+        }
+        Key::Named(Named::ArrowDown) if modifiers.is_empty() => {
+            Some(Message::WindowNavKeyPressed(WindowNavKey::ArrowDown))
+        }
+        Key::Named(Named::Enter) if modifiers.is_empty() => {
+            Some(Message::WindowNavKeyPressed(WindowNavKey::Enter))
+        }
+        Key::Named(Named::Backspace) if modifiers.is_empty() => {
+            Some(Message::WindowNavKeyPressed(WindowNavKey::Backspace))
         }
         _ => None,
     }
@@ -16574,6 +18644,41 @@ fn hash_file_bytes(path: &Path) -> std::io::Result<u64> {
         }
     }
     Ok(hash)
+}
+
+fn cleanup_open_with_staging_path(staging_root: &Path, local_path: &Path) {
+    let Some(parent) = local_path.parent() else {
+        return;
+    };
+    if parent != staging_root && parent.starts_with(staging_root) {
+        let _ = fs::remove_dir_all(parent);
+    }
+}
+
+fn cleanup_stale_open_with_dirs(staging_root: &Path) {
+    const STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = fs::read_dir(staging_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > STALE_AGE)
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -17213,23 +19318,25 @@ fn render_broadcast_banner(
     banner_text: String,
     chrome: ChromePalette,
 ) -> Element<'static, Message, Theme, iced::Renderer> {
-    let content = row![
+    let left_label = row![
         status_dot(chrome.danger),
         text(banner_text)
             .size(FONT_META)
             .font(ui_font_medium())
             .color(chrome.text_primary),
-        space::horizontal(),
-        button(text("Turn Off").size(FONT_META))
-            .padding([3, 10])
-            .style(tab_bar_button_style(chrome, false, true))
-            .on_press(Message::SetBroadcastInput(false)),
     ]
-    .spacing(10)
-    .padding([5, 12])
-    .align_y(Alignment::Center)
-    .wrap()
-    .vertical_spacing(4);
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let turn_off_btn = button(text("Turn Off").size(FONT_META))
+        .padding([3, 10])
+        .style(tab_bar_button_style(chrome, false, true))
+        .on_press(Message::SetBroadcastInput(false));
+
+    let content = row![container(left_label).width(Length::Fill), turn_off_btn]
+        .spacing(10)
+        .padding([5, 12])
+        .align_y(Alignment::Center);
 
     container(content)
         .width(Length::Fill)

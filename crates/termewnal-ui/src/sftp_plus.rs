@@ -1,7 +1,9 @@
 //! Remote-only SFTP Panel (`SFTP+`) UI, browsing state, file operations, context menu, and modals.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Local};
@@ -11,7 +13,7 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
-    text_input,
+    text_input, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle, Size,
@@ -31,14 +33,29 @@ use crate::sftp_drawer::{
 };
 use crate::ui_theme::{
     ChromePalette, FONT_BODY, FONT_META, FONT_SUBHEAD, PillTone, anchored_menu, apple_checkbox,
-    badge_pill, hairline_h, inset_well_style, list_row_button_style, modal_body_height,
-    modal_card_style, modal_overlay, modal_width, mono_font, pill_button_style, status_dot,
-    styled_input_style, tab_bar_button_style, tabby_scrollable_style, ui_font, ui_font_medium,
-    ui_font_semibold,
+    badge_pill, chrome_tooltip, hairline_h, inset_well_style, list_row_button_style,
+    modal_body_height, modal_card_style, modal_overlay, modal_width, mono_font, pill_button_style,
+    status_dot, styled_input_style, tab_bar_button_style, tabby_scrollable_style, ui_font,
+    ui_font_medium, ui_font_semibold,
 };
 
 const DOUBLE_CLICK_MAX_MS: u64 = 400;
 const SFTP_MODAL_INPUT_ID: &str = "sftp-plus-modal-input";
+
+/// Returns the widget `Id` for the SFTP+ editable remote path input of `session_id`.
+pub fn sftp_remote_path_input_id(session_id: SessionId) -> Id {
+    Id::from(format!("sftp-remote-path-{}", session_id.0))
+}
+
+/// Returns the widget `Id` for the SFTP+ file list scrollable container of `session_id`.
+pub fn sftp_file_list_id(session_id: SessionId) -> Id {
+    Id::from(format!("sftp-file-list-{}", session_id.0))
+}
+
+/// Returns the static widget `Id` for the SFTP+ Open With scrollable list.
+pub const fn sftp_open_with_list_id() -> Id {
+    Id::new("sftp-open-with-list")
+}
 
 /// Sortable columns displayed in the SFTP Panel file table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,8 +115,11 @@ pub struct SftpPaneBrowseState {
     pub sort_col: SftpSortColumn,
     pub sort_asc: bool,
     pub selected_paths: BTreeSet<String>,
+    pub last_anchor_path: Option<String>,
+    pub editing_path: bool,
     pub loading: bool,
     pub error: Option<String>,
+    pub text_input_focused: bool,
 }
 
 impl Default for SftpPaneBrowseState {
@@ -119,8 +139,11 @@ impl Default for SftpPaneBrowseState {
             sort_col: SftpSortColumn::Name,
             sort_asc: true,
             selected_paths: BTreeSet::new(),
+            last_anchor_path: None,
+            editing_path: false,
             loading: false,
             error: None,
+            text_input_focused: false,
         }
     }
 }
@@ -181,10 +204,72 @@ impl SftpPaneBrowseState {
         }
         if self.current_path != trimmed {
             self.selected_paths.clear();
+            self.last_anchor_path = None;
         }
         self.current_path = trimmed.to_string();
         self.path_input = trimmed.to_string();
+        self.editing_path = false;
         self.error = None;
+    }
+
+    /// Extends contiguous selection from the last anchor path (or first selected item) to `target_path`.
+    pub fn select_range_to(&mut self, ordered_paths: &[String], target_path: &str) {
+        let Some(target_idx) = ordered_paths.iter().position(|p| p == target_path) else {
+            return;
+        };
+        let anchor_idx = self
+            .last_anchor_path
+            .as_ref()
+            .and_then(|anchor| ordered_paths.iter().position(|p| p == anchor))
+            .or_else(|| {
+                ordered_paths
+                    .iter()
+                    .position(|p| self.selected_paths.contains(p))
+            })
+            .unwrap_or(target_idx);
+        let lo = anchor_idx.min(target_idx);
+        let hi = anchor_idx.max(target_idx);
+        self.selected_paths.clear();
+        for p in &ordered_paths[lo..=hi] {
+            self.selected_paths.insert(p.clone());
+        }
+        if self.last_anchor_path.is_none() {
+            self.last_anchor_path = Some(ordered_paths[anchor_idx].clone());
+        }
+    }
+
+    /// Moves single-row selection by `delta` rows within `ordered_paths`, returning the new row index.
+    pub fn step_selection(&mut self, ordered_paths: &[String], delta: isize) -> Option<usize> {
+        if ordered_paths.is_empty() {
+            return None;
+        }
+        let current_idx = self
+            .last_anchor_path
+            .as_ref()
+            .and_then(|anchor| ordered_paths.iter().position(|p| p == anchor))
+            .or_else(|| {
+                ordered_paths
+                    .iter()
+                    .position(|p| self.selected_paths.contains(p))
+            });
+        let next_idx = match current_idx {
+            Some(cur) => {
+                let raw = cur as isize + delta;
+                raw.clamp(0, ordered_paths.len().saturating_sub(1) as isize) as usize
+            }
+            None => {
+                if delta < 0 {
+                    ordered_paths.len().saturating_sub(1)
+                } else {
+                    0
+                }
+            }
+        };
+        let next_path = ordered_paths[next_idx].clone();
+        self.selected_paths.clear();
+        self.selected_paths.insert(next_path.clone());
+        self.last_anchor_path = Some(next_path);
+        Some(next_idx)
     }
 
     /// Toggles sort column or direction when the same column header is clicked.
@@ -208,6 +293,8 @@ impl SftpPaneBrowseState {
         self.navigating_history = false;
         self.bookmarks_open = false;
         self.selected_paths.clear();
+        self.last_anchor_path = None;
+        self.editing_path = false;
         self.loading = false;
         self.error = None;
     }
@@ -291,6 +378,9 @@ pub enum SftpModalState {
         new_name: String,
         error: Option<String>,
     },
+    ConfirmDelete {
+        entries: Vec<FileBrowserEntry>,
+    },
     EditPermissions {
         target_paths: Vec<String>,
         octal_input: String,
@@ -307,6 +397,7 @@ pub enum SftpModalState {
         file_name: String,
         editable: bool,
         loading: bool,
+        load_failed: bool,
         saving: bool,
         dirty: bool,
         close_after_save: bool,
@@ -350,6 +441,16 @@ pub struct WatchedRemoteFile {
     pub status_note: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedRemoteEntries {
+    entries_rev: u64,
+    filter_query: String,
+    show_hidden: bool,
+    sort_col: SftpSortColumn,
+    sort_asc: bool,
+    entries: Arc<[FileBrowserEntry]>,
+}
+
 /// Remote-only SFTP+ browsing and interaction state embedded inside [`SftpDrawerState`].
 #[derive(Debug, Clone, Default)]
 pub struct SftpPlusState {
@@ -360,6 +461,7 @@ pub struct SftpPlusState {
     pub modal: SftpModalState,
     pub last_click: Option<(String, Instant)>,
     pub watched_files: Vec<WatchedRemoteFile>,
+    entries_cache: RefCell<Option<CachedRemoteEntries>>,
 }
 
 impl SftpPlusState {
@@ -369,6 +471,7 @@ impl SftpPlusState {
         self.context_menu.close();
         self.modal = SftpModalState::None;
         self.watched_files.clear();
+        *self.entries_cache.borrow_mut() = None;
     }
 
     /// Updates remote history, home path, and selection upon a successful remote `list_dir`.
@@ -383,6 +486,8 @@ impl SftpPlusState {
         if ctrl_held {
             if !self.remote.selected_paths.insert(path.to_string()) {
                 self.remote.selected_paths.remove(path);
+            } else {
+                self.remote.last_anchor_path = Some(path.to_string());
             }
             self.last_click = None;
             return false;
@@ -390,6 +495,7 @@ impl SftpPlusState {
 
         self.remote.selected_paths.clear();
         self.remote.selected_paths.insert(path.to_string());
+        self.remote.last_anchor_path = Some(path.to_string());
 
         let now = Instant::now();
         let is_double = self.last_click.as_ref().is_some_and(|(prev_path, prev_at)| {
@@ -406,14 +512,74 @@ impl SftpPlusState {
     }
 }
 
-/// Returns filtered & sorted remote entries for `state`.
-pub fn visible_remote_entries(state: &SftpDrawerState) -> Vec<FileBrowserEntry> {
+/// Returns cached filtered & sorted remote entries for `state`.
+pub fn visible_remote_entries_cached(state: &SftpDrawerState) -> Arc<[FileBrowserEntry]> {
+    let entries_rev = state.entries_rev();
+    let prefs = &state.plus.remote;
+    {
+        let cache = state.plus.entries_cache.borrow();
+        if let Some(hit) = cache.as_ref()
+            && hit.entries_rev == entries_rev
+            && hit.show_hidden == prefs.show_hidden
+            && hit.sort_col == prefs.sort_col
+            && hit.sort_asc == prefs.sort_asc
+            && hit.filter_query == prefs.filter_query
+        {
+            return Arc::clone(&hit.entries);
+        }
+    }
+
     let raw: Vec<FileBrowserEntry> = state
         .entries()
         .iter()
         .map(FileBrowserEntry::from_remote)
         .collect();
-    sort_and_filter_entries(&raw, &state.plus.remote)
+    let sorted: Arc<[FileBrowserEntry]> = Arc::from(sort_and_filter_entries(&raw, prefs));
+    *state.plus.entries_cache.borrow_mut() = Some(CachedRemoteEntries {
+        entries_rev,
+        filter_query: prefs.filter_query.clone(),
+        show_hidden: prefs.show_hidden,
+        sort_col: prefs.sort_col,
+        sort_asc: prefs.sort_asc,
+        entries: Arc::clone(&sorted),
+    });
+    sorted
+}
+
+/// Returns filtered & sorted remote entries for `state`.
+pub fn visible_remote_entries(state: &SftpDrawerState) -> Vec<FileBrowserEntry> {
+    visible_remote_entries_cached(state).to_vec()
+}
+
+/// Splits a remote POSIX path into clickable `(segment_label, full_target_path)` breadcrumbs.
+pub fn remote_path_breadcrumbs(path: &str) -> Vec<(String, String)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return vec![(".".to_string(), ".".to_string())];
+    }
+    if trimmed.starts_with('/') {
+        let mut out = vec![("/".to_string(), "/".to_string())];
+        let mut accum = String::new();
+        for seg in trimmed.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            accum.push('/');
+            accum.push_str(seg);
+            out.push((seg.to_string(), accum.clone()));
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let mut accum = String::new();
+    for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+        if !accum.is_empty() {
+            accum.push('/');
+        }
+        accum.push_str(seg);
+        out.push((seg.to_string(), accum.clone()));
+    }
+    if out.is_empty() {
+        out.push((".".to_string(), ".".to_string()));
+    }
+    out
 }
 
 /// Filters hidden entries and substring query, then sorts directories-first using `prefs`.
@@ -517,6 +683,30 @@ pub fn render_sftp_panel<'a>(
     panel_width: f32,
     palette: &ThemePalette,
 ) -> Element<'a, Message, Theme, iced::Renderer> {
+    render_sftp_panel_with_drop_hover(
+        session_id,
+        state,
+        sftp_state,
+        bookmark_key,
+        has_connected_ssh,
+        panel_width,
+        false,
+        palette,
+    )
+}
+
+/// Renders the unified remote-only SFTP Panel (`SFTP+`) with explicit external OS file-hover feedback.
+#[allow(clippy::too_many_arguments)]
+pub fn render_sftp_panel_with_drop_hover<'a>(
+    session_id: SessionId,
+    state: &'a SftpDrawerState,
+    sftp_state: &'a SftpState,
+    bookmark_key: Option<&'a str>,
+    has_connected_ssh: bool,
+    panel_width: f32,
+    external_file_hovered: bool,
+    palette: &ThemePalette,
+) -> Element<'a, Message, Theme, iced::Renderer> {
     let chrome = ChromePalette::from_palette(palette);
     let snap = state.queue_snapshot();
     let prefs = &state.plus.remote;
@@ -609,11 +799,21 @@ pub fn render_sftp_panel<'a>(
     let header_bar = container(
         row![
             container(title_row).width(Length::Fill).clip(true),
-            transfers_btn,
-            button(text("×").size(14.0).color(chrome.text_secondary))
-                .padding([2, 7])
-                .style(tab_bar_button_style(chrome, false, false))
-                .on_press(Message::SftpSessionClose(session_id)),
+            chrome_tooltip(
+                transfers_btn,
+                "Toggle transfer queue",
+                tooltip::Position::Bottom,
+                chrome,
+            ),
+            chrome_tooltip(
+                button(text("×").size(14.0).color(chrome.text_secondary))
+                    .padding([2, 7])
+                    .style(tab_bar_button_style(chrome, false, false))
+                    .on_press(Message::SftpSessionClose(session_id)),
+                "Close SFTP+ panel",
+                tooltip::Position::Bottom,
+                chrome,
+            ),
         ]
         .spacing(4)
         .align_y(Alignment::Center),
@@ -634,7 +834,7 @@ pub fn render_sftp_panel<'a>(
         ..container::Style::default()
     });
 
-    let nav_icon = |glyph: SftpGlyph, enabled: bool, msg: Message| {
+    let nav_icon = |glyph: SftpGlyph, tip: &'static str, enabled: bool, msg: Message| {
         let color = if enabled {
             chrome.text_secondary
         } else {
@@ -649,7 +849,7 @@ pub fn render_sftp_panel<'a>(
         if enabled {
             btn = btn.on_press(msg);
         }
-        btn
+        chrome_tooltip(btn, tip, tooltip::Position::Bottom, chrome)
     };
 
     let current_path = state.current_path();
@@ -658,52 +858,71 @@ pub fn render_sftp_panel<'a>(
         .unwrap_or(&[]);
     let current_bookmarked = !current_path.is_empty() && bookmarks.iter().any(|b| b == current_path);
 
-    let hidden_btn = button(SftpGlyph::widget(
-        SftpGlyph::Eye,
+    let hidden_btn = chrome_tooltip(
+        button(SftpGlyph::widget(
+            SftpGlyph::Eye,
+            if prefs.show_hidden {
+                chrome.accent
+            } else {
+                chrome.text_muted
+            },
+            13.0,
+        ))
+        .padding([4, 6])
+        .style(tab_bar_button_style(chrome, prefs.show_hidden, false))
+        .on_press(Message::SftpSessionToggleHidden(session_id)),
         if prefs.show_hidden {
-            chrome.accent
+            "Hide dotfiles"
         } else {
-            chrome.text_muted
+            "Show hidden files"
         },
-        13.0,
-    ))
-    .padding([4, 6])
-    .style(tab_bar_button_style(chrome, prefs.show_hidden, false))
-    .on_press(Message::SftpSessionToggleHidden(session_id));
-
-    let filter_btn = button(SftpGlyph::widget(
-        SftpGlyph::Filter,
-        if prefs.filter_open || !prefs.filter_query.is_empty() {
-            chrome.accent
-        } else {
-            chrome.text_secondary
-        },
-        13.0,
-    ))
-    .padding([4, 6])
-    .style(tab_bar_button_style(
+        tooltip::Position::Bottom,
         chrome,
-        prefs.filter_open || !prefs.filter_query.is_empty(),
-        false,
-    ))
-    .on_press(Message::SftpSessionToggleFilter(session_id));
+    );
 
-    let star_btn = button(SftpGlyph::widget(
-        if current_bookmarked {
-            SftpGlyph::StarFilled
-        } else {
-            SftpGlyph::StarOutline
-        },
-        if current_bookmarked {
-            chrome.warning
-        } else {
-            chrome.text_secondary
-        },
-        13.0,
-    ))
-    .padding([4, 6])
-    .style(tab_bar_button_style(chrome, prefs.bookmarks_open, false))
-    .on_press(Message::SftpSessionToggleBookmarks(session_id));
+    let filter_btn = chrome_tooltip(
+        button(SftpGlyph::widget(
+            SftpGlyph::Filter,
+            if prefs.filter_open || !prefs.filter_query.is_empty() {
+                chrome.accent
+            } else {
+                chrome.text_secondary
+            },
+            13.0,
+        ))
+        .padding([4, 6])
+        .style(tab_bar_button_style(
+            chrome,
+            prefs.filter_open || !prefs.filter_query.is_empty(),
+            false,
+        ))
+        .on_press(Message::SftpSessionToggleFilter(session_id)),
+        "Filter entries",
+        tooltip::Position::Bottom,
+        chrome,
+    );
+
+    let star_btn = chrome_tooltip(
+        button(SftpGlyph::widget(
+            if current_bookmarked {
+                SftpGlyph::StarFilled
+            } else {
+                SftpGlyph::StarOutline
+            },
+            if current_bookmarked {
+                chrome.warning
+            } else {
+                chrome.text_secondary
+            },
+            13.0,
+        ))
+        .padding([4, 6])
+        .style(tab_bar_button_style(chrome, prefs.bookmarks_open, false))
+        .on_press(Message::SftpSessionToggleBookmarks(session_id)),
+        "Remote path bookmarks",
+        tooltip::Position::Bottom,
+        chrome,
+    );
 
     let bookmark_menu = render_bookmarks_popover(
         session_id,
@@ -713,14 +932,14 @@ pub fn render_sftp_panel<'a>(
         chrome,
     );
     let bookmarks_anchor = anchored_menu(
-        star_btn.into(),
+        star_btn,
         prefs.bookmarks_open,
         bookmark_menu,
         244.0,
         Message::SftpSessionDismissBookmarks(session_id),
     );
 
-    let upload_btn = |glyph: SftpGlyph, label: &'static str, msg: Message| {
+    let upload_btn = |glyph: SftpGlyph, label: &'static str, tip: &'static str, msg: Message| {
         let mut btn = button(
             row![
                 SftpGlyph::widget(
@@ -754,43 +973,50 @@ pub fn render_sftp_panel<'a>(
         if has_connected_ssh {
             btn = btn.on_press(msg);
         }
-        btn
+        chrome_tooltip(btn, tip, tooltip::Position::Bottom, chrome)
     };
 
     let controls_row = row![
         nav_icon(
             SftpGlyph::ChevronLeft,
+            "Back",
             prefs.can_go_back(),
             Message::SftpSessionBack(session_id),
         ),
         nav_icon(
             SftpGlyph::ChevronRight,
+            "Forward",
             prefs.can_go_forward(),
             Message::SftpSessionForward(session_id),
         ),
         nav_icon(
             SftpGlyph::ArrowUp,
+            "Parent directory (Backspace)",
             !current_path.is_empty() && current_path != "/",
             Message::SftpSessionUp(session_id),
         ),
         nav_icon(
             SftpGlyph::Refresh,
+            "Refresh directory (F5)",
             has_connected_ssh,
             Message::SftpSessionRefresh(session_id),
         ),
         nav_icon(
             SftpGlyph::Home,
+            "Go to home directory",
             has_connected_ssh,
             Message::SftpSessionHome(session_id),
         ),
         upload_btn(
             SftpGlyph::UploadFile,
             "File",
+            "Upload file(s) to current directory",
             Message::SftpSessionUploadFiles(session_id),
         ),
         upload_btn(
             SftpGlyph::UploadFolder,
             "Dir",
+            "Upload folder to current directory",
             Message::SftpSessionUploadFolder(session_id),
         ),
         hidden_btn,
@@ -802,18 +1028,85 @@ pub fn render_sftp_panel<'a>(
     .wrap()
     .vertical_spacing(3);
 
-    let path_input = text_input("Remote path...", &prefs.path_input)
-        .id(Id::from(format!("sftp-remote-path-{}", session_id.0)))
-        .size(FONT_META)
-        .font(mono_font())
-        .padding([4, 8])
-        .width(Length::Fill)
-        .style(styled_input_style(chrome))
-        .on_input(move |v| Message::SftpSessionPathInputChanged(session_id, v))
-        .on_submit(Message::SftpSessionNavigateSubmitted(session_id));
+    let location_row: Element<'a, Message, Theme, iced::Renderer> = if prefs.editing_path {
+        let path_input = text_input("Remote path...", &prefs.path_input)
+            .id(sftp_remote_path_input_id(session_id))
+            .size(FONT_META)
+            .font(mono_font())
+            .padding([4, 8])
+            .width(Length::Fill)
+            .style(styled_input_style(chrome))
+            .on_input(move |v| Message::SftpSessionPathInputChanged(session_id, v))
+            .on_submit(Message::SftpSessionNavigateSubmitted(session_id));
+        let cancel_btn = chrome_tooltip(
+            button(text("×").size(13.0).color(chrome.text_secondary))
+                .padding([3, 7])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::SftpSessionCancelEditPath(session_id)),
+            "Cancel editing path (Esc)",
+            tooltip::Position::Bottom,
+            chrome,
+        );
+        row![path_input, cancel_btn]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        let breadcrumbs = remote_path_breadcrumbs(current_path);
+        let mut breadcrumb_row = row![].spacing(2).align_y(Alignment::Center);
+        let last_crumb_idx = breadcrumbs.len().saturating_sub(1);
+        for (idx, (seg_label, target_path)) in breadcrumbs.into_iter().enumerate() {
+            if idx > 0 && seg_label != "/" {
+                breadcrumb_row = breadcrumb_row.push(
+                    text("/")
+                        .size(11.0)
+                        .font(mono_font())
+                        .color(chrome.text_muted),
+                );
+            }
+            let is_current = idx == last_crumb_idx;
+            let mut crumb_btn = button(
+                text(seg_label)
+                    .size(11.0)
+                    .font(mono_font())
+                    .color(if is_current {
+                        chrome.text_primary
+                    } else {
+                        chrome.text_secondary
+                    }),
+            )
+            .padding([1, 4])
+            .style(tab_bar_button_style(chrome, is_current, false));
+            if has_connected_ssh && !is_current {
+                crumb_btn = crumb_btn.on_press(Message::SftpSessionNavigateTo {
+                    session_id,
+                    path: target_path,
+                });
+            }
+            breadcrumb_row = breadcrumb_row.push(crumb_btn);
+        }
+        let breadcrumb_bar = scrollable(breadcrumb_row)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2).scroller_width(2),
+            ))
+            .width(Length::Fill);
+        let edit_btn = chrome_tooltip(
+            button(text("✎").size(12.0).color(chrome.text_secondary))
+                .padding([2, 7])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::SftpSessionBeginEditPath(session_id)),
+            "Edit remote path",
+            tooltip::Position::Bottom,
+            chrome,
+        );
+        row![breadcrumb_bar, edit_btn]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+    };
 
     let toolbar = container(
-        column![controls_row, path_input]
+        column![controls_row, location_row]
             .spacing(4)
             .width(Length::Fill),
     )
@@ -827,6 +1120,32 @@ pub fn render_sftp_panel<'a>(
     let mut panel_col = column![header_bar, hairline_h(chrome), toolbar, hairline_h(chrome)]
         .width(Length::Fill)
         .height(Length::Fill);
+
+    if external_file_hovered {
+        let target_dir = if current_path.is_empty() {
+            "/"
+        } else {
+            current_path
+        };
+        let drop_banner = container(
+            row![
+                status_dot(chrome.accent),
+                text(format!("Drop files to upload to {target_dir}"))
+                    .size(FONT_META)
+                    .font(ui_font_medium())
+                    .color(chrome.accent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 8])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(chrome.accent_soft.into()),
+            ..container::Style::default()
+        });
+        panel_col = panel_col.push(drop_banner).push(hairline_h(chrome));
+    }
 
     if prefs.filter_open {
         let filter_row = container(
@@ -985,13 +1304,24 @@ pub fn render_sftp_panel<'a>(
     if let Some(notice) = state.last_transfer_notice() {
         panel_col = panel_col
             .push(
-                container(text(notice.to_string()).size(11.0).color(chrome.warning))
-                    .padding(Padding::from([4, 8]))
-                    .width(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(chrome.warning_soft.into()),
-                        ..container::Style::default()
-                    }),
+                container(
+                    row![
+                        text(notice.to_string()).size(11.0).color(chrome.warning),
+                        space::horizontal(),
+                        button(text("×").size(11.0))
+                            .padding([1, 6])
+                            .style(tab_bar_button_style(chrome, false, false))
+                            .on_press(Message::SftpDismissTransferNotice(session_id)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([4, 8]))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(chrome.warning_soft.into()),
+                    ..container::Style::default()
+                }),
             )
             .push(hairline_h(chrome));
     }
@@ -1054,7 +1384,7 @@ pub fn render_sftp_panel<'a>(
 
     panel_col = panel_col.push(table_header).push(hairline_h(chrome));
 
-    let entries = visible_remote_entries(state);
+    let entries = visible_remote_entries_cached(state);
     let total_items = entries.len();
     let selected_entries: Vec<&FileBrowserEntry> = entries
         .iter()
@@ -1082,13 +1412,17 @@ pub fn render_sftp_panel<'a>(
             .into()
     } else {
         let mut list = column![].spacing(1).padding(Padding::from([2, 4]));
-        for entry in &entries {
+        for entry in entries.iter() {
             let is_selected = prefs.selected_paths.contains(&entry.full_path);
             let is_cut = state.plus.clipboard.as_ref().is_some_and(|clip| {
                 clip.op == SftpClipboardOp::Cut
                     && clip.entries.iter().any(|c| c.full_path == entry.full_path)
             });
 
+            let is_exec = !entry.is_dir
+                && !entry.is_symlink
+                && entry.permissions.is_some_and(|m| m & 0o111 != 0);
+            let is_dotfile = entry.name.starts_with('.');
             let icon_glyph = if entry.is_symlink {
                 SftpGlyph::Link
             } else if entry.is_dir {
@@ -1100,17 +1434,31 @@ pub fn render_sftp_panel<'a>(
                 chrome.warning
             } else if entry.is_symlink {
                 chrome.accent
+            } else if is_exec {
+                chrome.success
             } else {
                 chrome.text_secondary
             };
 
+            let base_name_color = if entry.is_symlink {
+                chrome.accent
+            } else if is_exec {
+                chrome.success
+            } else {
+                chrome.text_primary
+            };
             let name_color = if is_cut {
                 Color {
                     a: 0.5,
                     ..chrome.text_muted
                 }
+            } else if is_dotfile {
+                Color {
+                    a: 0.72,
+                    ..base_name_color
+                }
             } else {
-                chrome.text_primary
+                base_name_color
             };
             let meta_color = if is_cut {
                 Color {
@@ -1194,6 +1542,7 @@ pub fn render_sftp_panel<'a>(
             list = list.push(row_widget);
         }
         scrollable(list)
+            .id(sftp_file_list_id(session_id))
             .height(Length::Fill)
             .width(Length::Fill)
             .style(tabby_scrollable_style(chrome))
@@ -1252,19 +1601,19 @@ pub fn render_sftp_panel<'a>(
     }
 
     if state.plus.transfers_panel_open {
-        let queue_tray = container(
-            scrollable(
-                container(render_transfer_queue_section(state, chrome))
-                    .padding(Padding::from([6, 8])),
-            )
-            .height(Length::Fixed(164.0))
-            .style(tabby_scrollable_style(chrome)),
-        )
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(chrome.panel_bg.into()),
-            ..container::Style::default()
-        });
+        let tray_height = if snap.transfers.is_empty() {
+            Length::Shrink
+        } else {
+            Length::Fixed(164.0)
+        };
+        let queue_tray = container(render_transfer_queue_section(state, chrome))
+            .height(tray_height)
+            .width(Length::Fill)
+            .padding(Padding::from([6, 8]))
+            .style(move |_| container::Style {
+                background: Some(chrome.panel_bg.into()),
+                ..container::Style::default()
+            });
         panel_col = panel_col.push(hairline_h(chrome)).push(queue_tray);
     }
 
@@ -1273,6 +1622,15 @@ pub fn render_sftp_panel<'a>(
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(chrome.term_bg.into()),
+            border: if external_file_hovered {
+                Border {
+                    color: chrome.accent,
+                    width: 2.0,
+                    radius: 0.0.into(),
+                }
+            } else {
+                Border::default()
+            },
             ..container::Style::default()
         });
 
@@ -1491,7 +1849,7 @@ pub fn render_sftp_context_menu_overlay<'a>(
         return None;
     }
     let chrome = ChromePalette::from_palette(palette);
-    let visible = visible_remote_entries(state);
+    let visible = visible_remote_entries_cached(state);
     let selected_entries: Vec<&FileBrowserEntry> = visible
         .iter()
         .filter(|e| state.plus.remote.selected_paths.contains(&e.full_path))
@@ -1840,6 +2198,70 @@ pub fn render_sftp_plus_modal<'a>(
             );
             Some(modal_overlay(card, Some(Message::SftpDismissModal(sid)), 90.0))
         }
+        SftpModalState::ConfirmDelete { entries } => {
+            let count = entries.len();
+            let dir_count = entries
+                .iter()
+                .filter(|e| e.is_dir && !e.is_symlink)
+                .count();
+            let mut body = column![
+                text(if count == 1 {
+                    format!("Delete remote item \"{}\"?", entries[0].name)
+                } else {
+                    format!("Delete {count} selected remote items?")
+                })
+                .size(FONT_BODY)
+                .color(chrome.text_primary),
+            ]
+            .spacing(8);
+            if dir_count > 0 {
+                body = body.push(
+                    text(format!(
+                        "Warning: {dir_count} folder(s) will be deleted recursively along with all contents. This cannot be undone."
+                    ))
+                    .size(FONT_META)
+                    .color(chrome.danger),
+                );
+            }
+            for entry in entries.iter().take(5) {
+                body = body.push(
+                    text(format!("• {}", entry.full_path))
+                        .size(FONT_META)
+                        .font(mono_font())
+                        .color(chrome.text_secondary),
+                );
+            }
+            if count > 5 {
+                body = body.push(
+                    text(format!("… and {} more", count - 5))
+                        .size(FONT_META)
+                        .color(chrome.text_muted),
+                );
+            }
+            let confirm_msg = sid.map_or(Message::SftpDismissModal(None), Message::SftpConfirmDelete);
+            let footer = row![
+                space::horizontal(),
+                button(text("Cancel").size(FONT_BODY).font(ui_font_medium()))
+                    .padding([6, 14])
+                    .style(pill_button_style(chrome, PillTone::Subtle))
+                    .on_press(Message::SftpDismissModal(sid)),
+                button(text("Delete").size(FONT_BODY).font(ui_font_medium()))
+                    .padding([6, 16])
+                    .style(pill_button_style(chrome, PillTone::Danger))
+                    .on_press(confirm_msg),
+            ]
+            .spacing(8);
+
+            let card = build_modal_shell_for_session(
+                "Confirm Remote Delete",
+                body.into(),
+                footer.into(),
+                modal_width(460.0, window_width),
+                chrome,
+                sid,
+            );
+            Some(modal_overlay(card, Some(Message::SftpDismissModal(sid)), 90.0))
+        }
         SftpModalState::EditPermissions {
             target_paths,
             octal_input,
@@ -2049,6 +2471,7 @@ pub fn render_sftp_plus_modal<'a>(
             file_name,
             editable,
             loading,
+            load_failed,
             saving,
             dirty,
             close_after_save: _,
@@ -2108,7 +2531,7 @@ pub fn render_sftp_plus_modal<'a>(
             .spacing(8)
             .align_y(Alignment::Center);
 
-            if !*editable && !*loading {
+            if !*editable && !*loading && !*load_failed {
                 header_row = header_row.push(
                     button(text("Switch to Edit").size(FONT_META).font(ui_font_medium()))
                         .padding([3, 8])
@@ -2465,6 +2888,49 @@ pub fn render_sftp_plus_modal<'a>(
                     .center_y(Length::Fill)
                     .style(move |_| inset_well_style(chrome)),
                 );
+            } else if *load_failed {
+                let err_msg = error
+                    .as_deref()
+                    .unwrap_or("Unable to load file contents in editor.")
+                    .to_string();
+                let fallback_box = column![
+                    row![
+                        status_dot(chrome.danger),
+                        text("Cannot preview or edit this file inline")
+                            .size(FONT_SUBHEAD)
+                            .font(ui_font_medium())
+                            .color(chrome.text_primary),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(err_msg).size(FONT_BODY).color(chrome.danger),
+                    text("Files over 2 MiB or binary files cannot be edited inline. Download locally or open with an external app instead.")
+                        .size(FONT_META)
+                        .color(chrome.text_muted),
+                    row![
+                        button(text("Download").size(FONT_BODY).font(ui_font_medium()))
+                            .padding([6, 14])
+                            .style(pill_button_style(chrome, PillTone::Primary))
+                            .on_press_maybe(sid.map(Message::SftpModalDownloadCurrentFile)),
+                        button(text("Open with...").size(FONT_BODY).font(ui_font_medium()))
+                            .padding([6, 14])
+                            .style(pill_button_style(chrome, PillTone::Subtle))
+                            .on_press_maybe(sid.map(Message::SftpModalOpenWithCurrentFile)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10)
+                .max_width(480.0);
+                body = body.push(
+                    container(fallback_box)
+                        .height(Length::Fixed(editor_h))
+                        .width(Length::Fill)
+                        .padding(20)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .style(move |_| inset_well_style(chrome)),
+                );
             } else {
                 let editor = RemoteEditor::new(
                     content,
@@ -2533,7 +2999,9 @@ pub fn render_sftp_plus_modal<'a>(
                 body = body.push(status_row);
             }
 
-            if let Some(err) = error {
+            if let Some(err) = error
+                && !*load_failed
+            {
                 body = body.push(text(err.clone()).size(FONT_META).color(chrome.danger));
             }
 
@@ -2544,7 +3012,7 @@ pub fn render_sftp_plus_modal<'a>(
                     .style(pill_button_style(chrome, PillTone::Subtle))
                     .on_press(Message::SftpModalRequestClose(sid)),
             );
-            if *editable {
+            if *editable && !*load_failed {
                 let save_label = if *saving { "Saving..." } else { "Save (Ctrl+S)" };
                 let mut save_btn = button(text(save_label).size(FONT_BODY).font(ui_font_medium()))
                     .padding([6, 16])
@@ -2668,27 +3136,37 @@ pub fn render_sftp_plus_modal<'a>(
                         .is_some_and(|sel| sel == &app.launch_path);
 
                     let mut title_col = column![
-                        text(app.name.clone())
-                            .size(FONT_BODY)
-                            .font(if is_selected {
-                                ui_font_semibold()
-                            } else {
-                                ui_font_medium()
-                            })
-                            .color(if is_selected {
-                                chrome.accent
-                            } else {
-                                chrome.text_primary
-                            }),
+                        container(
+                            text(app.name.clone())
+                                .size(FONT_BODY)
+                                .wrapping(text::Wrapping::None)
+                                .font(if is_selected {
+                                    ui_font_semibold()
+                                } else {
+                                    ui_font_medium()
+                                })
+                                .color(if is_selected {
+                                    chrome.accent
+                                } else {
+                                    chrome.text_primary
+                                }),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
                     ]
                     .spacing(1)
                     .width(Length::Fill);
 
                     if let Some(sub) = app.subtitle.as_ref() {
                         title_col = title_col.push(
-                            text(sub.clone())
-                                .size(FONT_META)
-                                .color(chrome.text_secondary),
+                            container(
+                                text(sub.clone())
+                                    .size(FONT_META)
+                                    .wrapping(text::Wrapping::None)
+                                    .color(chrome.text_secondary),
+                            )
+                            .width(Length::Fill)
+                            .clip(true),
                         );
                     }
 
@@ -2717,10 +3195,15 @@ pub fn render_sftp_plus_modal<'a>(
                         ));
                     }
                     meta_row = meta_row.push(
-                        text(app.command_label.clone())
-                            .size(FONT_META)
-                            .font(mono_font())
-                            .color(chrome.text_muted),
+                        container(
+                            text(app.command_label.clone())
+                                .size(FONT_META)
+                                .font(mono_font())
+                                .wrapping(text::Wrapping::None)
+                                .color(chrome.text_muted),
+                        )
+                        .max_width(180.0)
+                        .clip(true),
                     );
 
                     button(
@@ -2771,11 +3254,15 @@ pub fn render_sftp_plus_modal<'a>(
                 }
 
                 body = body.push(
-                    container(scrollable(app_list).style(tabby_scrollable_style(chrome)))
-                        .height(Length::Fixed(list_h))
-                        .width(Length::Fill)
-                        .padding(4)
-                        .style(move |_| inset_well_style(chrome)),
+                    container(
+                        scrollable(app_list)
+                            .id(sftp_open_with_list_id())
+                            .style(tabby_scrollable_style(chrome)),
+                    )
+                    .height(Length::Fixed(list_h))
+                    .width(Length::Fill)
+                    .padding(4)
+                    .style(move |_| inset_well_style(chrome)),
                 );
             }
 
@@ -3175,6 +3662,16 @@ impl Widget<Message, Theme, iced::Renderer> for SftpPanelInteract<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let Event::Window(iced::window::Event::FileDropped(path)) = event
+            && cursor.is_over(layout.bounds())
+        {
+            shell.publish(Message::SftpSessionFileDropped {
+                session_id: self.session_id,
+                path: path.clone(),
+            });
+            shell.capture_event();
+            return;
+        }
         if matches!(
             event,
             Event::Mouse(mouse::Event::ButtonPressed(
@@ -3318,11 +3815,18 @@ impl Widget<Message, Theme, iced::Renderer> for SftpRowInteract<'_> {
         if cursor.is_over(layout.bounds()) {
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    shell.publish(Message::SftpSessionRowClicked {
-                        session_id: self.session_id,
-                        path: self.path.clone(),
-                        ctrl_held: state.modifiers.control() || state.modifiers.logo(),
-                    });
+                    if state.modifiers.shift() {
+                        shell.publish(Message::SftpSessionShiftClickEntry {
+                            session_id: self.session_id,
+                            path: self.path.clone(),
+                        });
+                    } else {
+                        shell.publish(Message::SftpSessionRowClicked {
+                            session_id: self.session_id,
+                            path: self.path.clone(),
+                            ctrl_held: state.modifiers.control() || state.modifiers.logo(),
+                        });
+                    }
                     shell.capture_event();
                     return;
                 }

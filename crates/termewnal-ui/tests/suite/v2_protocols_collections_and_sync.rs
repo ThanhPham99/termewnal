@@ -1,23 +1,28 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tempfile::TempDir;
 use termewnal_core::{
-    ConfigPaths, ConfigSyncService, DockerRuntime, EncryptedVault, InMemorySecretStore,
-    ProfileTarget, QuickCommand, SecretStore as _, SerialInputMode, SerialOutputMode,
-    SyncProviderKind, VaultBackend, VaultConfig, VaultSession, load_quick_commands,
-    load_workspaces,
+    ConfigFileKind, ConfigPaths, ConfigSyncService, DockerRuntime, EncryptedVault,
+    InMemorySecretStore, LayoutSplitNode, NewlineMode, ProfileTarget, QuakeEdge, QuickCommand,
+    SecretStore as _, SerialFlowControl, SerialInputMode, SerialOutputMode, SerialParity,
+    SessionDescriptor, SyncProviderKind, TabLayout, TunnelDirection, VaultBackend, VaultConfig,
+    VaultSession, WorkspaceTemplate, WorkspacesConfig, load_config, load_profiles,
+    load_quick_commands, load_workspaces, save_config, save_workspaces,
 };
 use termewnal_protocols::{
     CommandOutputRunner, ContainerInfo, ProtocolError, ProtocolStatus, SerialByteStream,
     SerialConnectConfig, SerialPortInfo, SerialPortOpener, ZmodemEngine,
 };
 use termewnal_pty::PtyEvent;
+use termewnal_ssh::TransportStatus;
+use termewnal_ui::command_palette::PaletteAction;
 use termewnal_ui::{
-    Message, ProfileAuthChoice, ProfileKindChoice, ProtocolLauncherTab, SessionKindLabel,
-    SplitAxis,
+    GlobalHotkeyRegistrar, HotkeyRegistrationGuard, Message, ProfileAuthChoice,
+    ProfileKindChoice, ProtocolLauncherTab, SessionKindLabel, SettingsTab, SplitAxis,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -476,6 +481,9 @@ async fn telnet_loopback_and_docker_discovery_and_zmodem_end_to_end() {
             session_id: serial_sid,
             event: PtyEvent::Output,
         });
+        if let Some((offer_sid, _, _)) = state.pending_zmodem_receive_offer() {
+            let _ = state.update(Message::AcceptZmodemReceive(offer_sid));
+        }
         if expected_dl.exists() && std::fs::read(&expected_dl).unwrap_or_default() == b"FIRMWARE_V2_PAYLOAD" {
             received_ok = true;
             break;
@@ -780,3 +788,530 @@ fn serial_and_telnet_status_updates_show_auto_reconnecting_and_reconnected_succe
     );
     let _ = state.view(win);
 }
+
+#[tokio::test]
+async fn protocol_hardening_disconnect_reconnect_zmodem_decline_cancel_and_discovery_errors() {
+    use iced::window;
+    use std::fs;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let (stream, rx_from_peer, tx_to_peer) = LoopbackSerialStream::new_pair();
+    let opener = Arc::new(MockSerialOpener { stream });
+    let download_dir = dir.path().join("z_dl");
+    fs::create_dir_all(&download_dir).unwrap();
+
+    let mut state = boot_test_app(paths)
+        .unwrap()
+        .with_serial_opener(opener);
+    state.set_sftp_download_dir(download_dir.clone());
+    let win = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(win));
+
+    // 1. Serial Disconnect -> Reconnect spawns a fresh live actor instead of deadlocking.
+    let _ = state.update(Message::OpenProtocolLauncherModal(ProtocolLauncherTab::Serial));
+    let _ = state.update(Message::ProtocolSerialPortChanged("/dev/ttyUSB9".to_string()));
+    let _ = state.update(Message::LaunchQuickSerial);
+    let serial_sid = state.active_session_id().unwrap();
+    let _ = state.update(Message::SerialDisconnect(serial_sid));
+    let _ = state.update(Message::SerialReconnect(serial_sid));
+    tx_to_peer.lock().unwrap().clear();
+    let mut serial_reconnected_io = false;
+    for _ in 0..40 {
+        let _ = state.update(Message::TerminalInput {
+            session_id: serial_sid,
+            bytes: b"ping_after_reconn\r".to_vec(),
+        });
+        if tx_to_peer
+            .lock()
+            .unwrap()
+            .make_contiguous()
+            .windows(b"ping_after_reconn".len())
+            .any(|w| w == b"ping_after_reconn")
+        {
+            serial_reconnected_io = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        serial_reconnected_io,
+        "SerialReconnect after SerialDisconnect must accept I/O on a fresh actor"
+    );
+
+    // 2. Zmodem incoming offer waits for explicit confirmation -> DeclineZmodemReceive skips without writing.
+    let z_src = dir.path().join("z_src");
+    fs::create_dir_all(&z_src).unwrap();
+    let offered_file = z_src.join("secret.bin");
+    fs::write(&offered_file, b"TOP_SECRET").unwrap();
+    let mut peer = ZmodemEngine::new(&z_src);
+    let init = peer.start_send(vec![offered_file]).unwrap();
+    rx_from_peer.lock().unwrap().extend(init.wire_output);
+
+    let mut saw_offer = false;
+    for _ in 0..80 {
+        let outgoing: Vec<u8> = tx_to_peer.lock().unwrap().drain(..).collect();
+        if !outgoing.is_empty() {
+            let st = peer.feed_wire(&outgoing).unwrap();
+            rx_from_peer.lock().unwrap().extend(st.wire_output);
+        }
+        let _ = state.update(Message::PtyEvent {
+            session_id: serial_sid,
+            event: PtyEvent::Output,
+        });
+        if state.pending_zmodem_receive_offer().is_some() {
+            saw_offer = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_offer, "expected confirmation offer before writing file");
+    assert!(!download_dir.join("secret.bin").exists());
+    drop(state.view(win));
+
+    let _ = state.update(Message::DeclineZmodemReceive(serial_sid));
+    assert!(state.pending_zmodem_receive_offer().is_none());
+    assert!(!download_dir.join("secret.bin").exists());
+
+    // CancelZmodem clears active session cleanly.
+    let cancel_test_file = z_src.join("cancel_me.bin");
+    fs::write(&cancel_test_file, b"CANCEL_ME").unwrap();
+    let _ = state.update(Message::StartZmodemSend {
+        session_id: serial_sid,
+        files: vec![cancel_test_file],
+    });
+    let _ = state.update(Message::CancelZmodem(serial_sid));
+    assert!(state.status_bar_snapshot().zmodem_active_session.is_none());
+
+    // 3. Telnet Disconnect -> Reconnect starts fresh TCP connection without deadlocking.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let t_addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_srv = Arc::clone(&accept_count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            accept_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = sock.write_all(b"OK\r\n").await;
+                let mut buf = [0u8; 128];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let _ = state.update(Message::OpenProtocolLauncherModal(ProtocolLauncherTab::Telnet));
+    let _ = state.update(Message::ProtocolTelnetHostChanged("127.0.0.1".to_string()));
+    let _ = state.update(Message::ProtocolTelnetPortChanged(t_addr.port().to_string()));
+    let _ = state.update(Message::LaunchQuickTelnet);
+    let telnet_sid = state.active_session_id().unwrap();
+    for _ in 0..40 {
+        if accept_count.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let _ = state.update(Message::TelnetDisconnect(telnet_sid));
+    let _ = state.update(Message::TelnetReconnect(telnet_sid));
+    for _ in 0..50 {
+        if accept_count.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(accept_count.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    let _ = state.view(win);
+
+    // 4. ProtocolDiscoveryLoaded updates launcher cleanly and surfaces Docker diagnostics.
+    let _ = state.update(Message::ProtocolDiscoveryLoaded {
+        containers: Vec::new(),
+        docker_error: Some("Docker: daemon down; Podman: missing".to_string()),
+        serial_ports: Ok(Vec::new()),
+    });
+    assert!(state.protocol_launcher().containers.is_empty());
+    assert_eq!(
+        state.protocol_launcher().error.as_deref(),
+        Some("Docker: daemon down; Podman: missing")
+    );
+}
+
+struct RecordingHotkeyRegistrar {
+    specs: Mutex<Vec<String>>,
+    registrations: AtomicUsize,
+}
+
+impl GlobalHotkeyRegistrar for RecordingHotkeyRegistrar {
+    fn backend_name(&self) -> &'static str {
+        "recording-mock"
+    }
+
+    fn register(
+        &self,
+        spec: &str,
+        _on_trigger: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Option<Box<dyn HotkeyRegistrationGuard>>, String> {
+        self.specs.lock().unwrap().push(spec.to_string());
+        self.registrations.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[test]
+fn quick_command_confirm_preserves_broadcast_override() {
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let mut state = boot_test_app(paths).unwrap();
+    let _ = state.update(Message::SplitFocusedPane(SplitAxis::Vertical));
+    let tab_id = state.active_tab_id().unwrap();
+    let panes: Vec<_> = state
+        .workspace()
+        .tab(tab_id)
+        .unwrap()
+        .root
+        .session_ids();
+    assert_eq!(panes.len(), 2);
+    let pty1 = state.session(panes[0]).unwrap().pty().clone();
+    let pty2 = state.session(panes[1]).unwrap().pty().clone();
+
+    let _ = state.update(Message::OpenQuickCommandsModal);
+    let _ = state.update(Message::QuickCommandNameChanged("Confirm Bcast".to_string()));
+    let _ = state.update(Message::QuickCommandBodyChanged(
+        "echo QC_CONFIRM_BCAST".to_string(),
+    ));
+    let _ = state.update(Message::QuickCommandConfirmToggled(true));
+    let _ = state.update(Message::QuickCommandSave);
+    let id = state.quick_commands()[0].id.clone();
+
+    // Request execution with broadcast_override = Some(true).
+    let _ = state.update(Message::ExecuteQuickCommand {
+        id: id.clone(),
+        broadcast_override: Some(true),
+    });
+    assert_eq!(
+        state.quick_commands_ui().confirm_pending_id.as_deref(),
+        Some(id.as_str())
+    );
+    assert_eq!(
+        state.quick_commands_ui().confirm_broadcast_override,
+        Some(true)
+    );
+
+    let _ = state.update(Message::ConfirmExecuteQuickCommand(id));
+    assert!(
+        pty1.wait_for_output(Duration::from_secs(5), |s| {
+            s.visible_text().contains("QC_CONFIRM_BCAST")
+        }),
+        "pane 1 missing confirmed broadcast command"
+    );
+    assert!(
+        pty2.wait_for_output(Duration::from_secs(5), |s| {
+            s.visible_text().contains("QC_CONFIRM_BCAST")
+        }),
+        "pane 2 missing confirmed broadcast command"
+    );
+}
+
+#[test]
+fn highlight_rule_ids_remain_unique_across_add_delete_add() {
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let mut state = boot_test_app(paths).unwrap();
+
+    let _ = state.update(Message::OpenSettingsModal);
+    let _ = state.update(Message::SettingsSelectTab(SettingsTab::Highlights));
+
+    for pat in ["ERR", "WARN", "INFO"] {
+        let _ = state.update(Message::SettingsHighlightNameChanged(pat.to_string()));
+        let _ = state.update(Message::SettingsHighlightPatternChanged(pat.to_string()));
+        let _ = state.update(Message::SettingsHighlightFgChanged("#FF5555".to_string()));
+        let _ = state.update(Message::SettingsAddHighlightRule);
+    }
+    let rules = &state.settings_ui().draft().terminal.highlight_rules;
+    assert_eq!(rules.len(), 3);
+    let first_id = rules[0].id.clone();
+
+    let _ = state.update(Message::SettingsDeleteHighlightRule(first_id));
+    assert_eq!(state.settings_ui().draft().terminal.highlight_rules.len(), 2);
+
+    let _ = state.update(Message::SettingsHighlightNameChanged("CRIT".to_string()));
+    let _ = state.update(Message::SettingsHighlightPatternChanged("ERR".to_string()));
+    let _ = state.update(Message::SettingsHighlightFgChanged("#FF5555".to_string()));
+    let _ = state.update(Message::SettingsAddHighlightRule);
+
+    let final_ids: BTreeSet<&str> = state
+        .settings_ui()
+        .draft()
+        .terminal
+        .highlight_rules
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(
+        final_ids.len(),
+        3,
+        "highlight rule ids collided after delete+add: {:?}",
+        state.settings_ui().draft().terminal.highlight_rules
+    );
+}
+
+#[test]
+fn tabby_import_reloads_quick_commands_and_reports_count() {
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let yaml_path = dir.path().join("tabby-config.yaml");
+    std::fs::write(
+        &yaml_path,
+        "profiles: []\nquickCmds:\n  - name: Check Uptime\n    text: uptime\n    group: Diagnostics\n    appendCR: true\n",
+    )
+    .unwrap();
+
+    let mut state = boot_test_app(paths.clone()).unwrap();
+    assert!(state.quick_commands().is_empty());
+
+    let _ = state.update(Message::OpenTabbyImportModal);
+    let _ = state.update(Message::TabbyImportPathChanged(
+        yaml_path.display().to_string(),
+    ));
+    let _ = state.update(Message::SubmitTabbyImport);
+
+    assert_eq!(state.quick_commands().len(), 1);
+    assert_eq!(state.quick_commands()[0].name, "Check Uptime");
+    assert_eq!(load_quick_commands(&paths).unwrap().commands.len(), 1);
+    let summary = state
+        .tabby_import()
+        .summary()
+        .expect("tabby summary present");
+    assert_eq!(summary.added_quick_commands_count, 1);
+}
+
+#[test]
+fn quake_settings_roundtrip_hotkey_sync_and_command_palette_toggle() {
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let registrar = Arc::new(RecordingHotkeyRegistrar {
+        specs: Mutex::new(Vec::new()),
+        registrations: AtomicUsize::new(0),
+    });
+
+    let mut state = boot_test_app(paths.clone())
+        .unwrap()
+        .with_hotkey_registrar(Arc::clone(&registrar) as Arc<dyn GlobalHotkeyRegistrar>);
+
+    let _ = state.update(Message::OpenSettingsModal);
+    let _ = state.update(Message::SettingsQuakeEnabledToggled(true));
+    let _ = state.update(Message::SettingsQuakeEdgeSelected(QuakeEdge::Bottom));
+    let _ = state.update(Message::SettingsQuakeSizeChanged("60".to_string()));
+    let _ = state.update(Message::SettingsQuakeHotkeyChanged(
+        "Ctrl+Shift+Space".to_string(),
+    ));
+    let _ = state.update(Message::SettingsQuakeHideOnBlurToggled(true));
+    let _ = state.update(Message::SettingsTrayNotificationsToggled(false));
+    let _ = state.update(Message::SettingsSave);
+
+    let saved = load_config(&paths).unwrap();
+    assert!(saved.quake.enabled);
+    assert_eq!(saved.quake.edge, QuakeEdge::Bottom);
+    assert_eq!(saved.quake.size_percent, 60);
+    assert_eq!(saved.quake.hotkey, "Ctrl+Shift+Space");
+    assert!(saved.quake.hide_on_blur);
+    assert!(!saved.tray.show_notifications);
+    assert_eq!(registrar.registrations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        registrar.specs.lock().unwrap().as_slice(),
+        &["Ctrl+Shift+Space".to_string()]
+    );
+
+    // Hot-reloading config.toml also re-synchronizes the global hotkey registrar.
+    let mut external_cfg = saved;
+    external_cfg.quake.hotkey = "Ctrl+Alt+Q".to_string();
+    save_config(&paths, &external_cfg).unwrap();
+    let _ = state.update(Message::ConfigFilesChanged(vec![
+        ConfigFileKind::AppConfig,
+    ]));
+    assert_eq!(registrar.registrations.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        registrar.specs.lock().unwrap().last().map(String::as_str),
+        Some("Ctrl+Alt+Q")
+    );
+
+    // Command Palette exposes and executes ToggleQuake.
+    assert!(
+        state
+            .command_palette_items()
+            .iter()
+            .any(|item| item.action == PaletteAction::ToggleQuake)
+    );
+    assert!(!state.quake().is_visible());
+    let _ = state.update(Message::CommandPaletteExecuteItem(
+        PaletteAction::ToggleQuake,
+    ));
+    assert!(state.quake().is_visible());
+}
+
+#[test]
+fn profile_editor_roundtrips_local_args_serial_framing_tunnel_and_login_script_fields() {
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let mut state = boot_test_app(paths.clone()).unwrap();
+
+    // 1. LocalShell args round-trip
+    let _ = state.update(Message::OpenNewProfileModal);
+    let _ = state.update(Message::ProfileFormNameChanged("Custom Bash".to_string()));
+    let _ = state.update(Message::ProfileFormKindChanged(ProfileKindChoice::LocalShell));
+    let _ = state.update(Message::ProfileFormLocalShellChanged("/bin/sh".to_string()));
+    let _ = state.update(Message::ProfileFormLocalArgsChanged(
+        "-l -c \"echo hi\"".to_string(),
+    ));
+    let _ = state.update(Message::ProfileSave);
+
+    // 2. Serial framing & newline mode round-trip
+    let _ = state.update(Message::OpenNewProfileModal);
+    let _ = state.update(Message::ProfileFormNameChanged("Lab UART".to_string()));
+    let _ = state.update(Message::ProfileFormKindChanged(ProfileKindChoice::Serial));
+    let _ = state.update(Message::ProfileFormSerialPortChanged(
+        "/dev/ttyUSB0".to_string(),
+    ));
+    let _ = state.update(Message::ProfileFormSerialDataBitsChanged(7));
+    let _ = state.update(Message::ProfileFormSerialParityChanged(SerialParity::Even));
+    let _ = state.update(Message::ProfileFormSerialStopBitsChanged(2));
+    let _ = state.update(Message::ProfileFormSerialFlowControlChanged(
+        SerialFlowControl::Hardware,
+    ));
+    let _ = state.update(Message::ProfileFormSerialNewlineModeChanged(
+        NewlineMode::CrLf,
+    ));
+    let _ = state.update(Message::ProfileSave);
+
+    // 3. SSH Tunnel (direction/bind_host/standalone/hold_grace) & Login Script (delay/newline/secret_ref)
+    let _ = state.update(Message::OpenNewProfileModal);
+    let _ = state.update(Message::ProfileFormNameChanged("Bastion".to_string()));
+    let _ = state.update(Message::ProfileFormHostChanged(
+        "bastion.internal".to_string(),
+    ));
+    let _ = state.update(Message::ProfileFormUsernameChanged("ops".to_string()));
+    let _ = state.update(Message::ProfileFormAuthChanged(ProfileAuthChoice::Agent));
+    let _ = state.update(Message::ProfileFormTunnelNameChanged("SOCKS".to_string()));
+    let _ = state.update(Message::ProfileFormTunnelDirectionChanged(
+        TunnelDirection::Dynamic,
+    ));
+    let _ = state.update(Message::ProfileFormTunnelBindHostChanged(
+        "0.0.0.0".to_string(),
+    ));
+    let _ = state.update(Message::ProfileFormTunnelBindPortChanged("1080".to_string()));
+    let _ = state.update(Message::ProfileFormTunnelStandaloneToggled(true));
+    let _ = state.update(Message::ProfileFormTunnelHoldGraceChanged("15".to_string()));
+    let _ = state.update(Message::ProfileFormAddTunnel);
+    let _ = state.update(Message::ProfileFormScriptExpectChanged("OTP:".to_string()));
+    let _ = state.update(Message::ProfileFormScriptSendChanged("123456".to_string()));
+    let _ = state.update(Message::ProfileFormScriptDelayChanged("250".to_string()));
+    let _ = state.update(Message::ProfileFormScriptAppendNewlineToggled(false));
+    let _ = state.update(Message::ProfileFormScriptSecretRefChanged(
+        "vault/otp-seed".to_string(),
+    ));
+    let _ = state.update(Message::ProfileFormAddScriptStep);
+    let _ = state.update(Message::ProfileSave);
+
+    let saved = load_profiles(&paths).unwrap();
+    assert_eq!(saved.profiles.len(), 3);
+
+    match &saved.profiles[0].target {
+        ProfileTarget::LocalShell { args, .. } => {
+            assert_eq!(args, &vec!["-l".to_string(), "-c".to_string(), "echo hi".to_string()]);
+        }
+        other => panic!("unexpected local target: {other:?}"),
+    }
+
+    match &saved.profiles[1].target {
+        ProfileTarget::Serial {
+            data_bits,
+            parity,
+            stop_bits,
+            flow_control,
+            newline_mode,
+            ..
+        } => {
+            assert_eq!(*data_bits, 7);
+            assert_eq!(*parity, SerialParity::Even);
+            assert_eq!(*stop_bits, 2);
+            assert_eq!(*flow_control, SerialFlowControl::Hardware);
+            assert_eq!(*newline_mode, NewlineMode::CrLf);
+        }
+        other => panic!("unexpected serial target: {other:?}"),
+    }
+
+    let ssh_profile = &saved.profiles[2];
+    assert_eq!(ssh_profile.tunnels.len(), 1);
+    assert_eq!(ssh_profile.tunnels[0].direction, TunnelDirection::Dynamic);
+    assert_eq!(ssh_profile.tunnels[0].bind_host, "0.0.0.0");
+    assert!(ssh_profile.tunnels[0].standalone);
+    assert_eq!(ssh_profile.tunnels[0].hold_grace_secs, Some(15));
+    match &ssh_profile.target {
+        ProfileTarget::Ssh { login_scripts, .. } => {
+            assert_eq!(login_scripts.len(), 1);
+            assert_eq!(login_scripts[0].delay_ms, 250);
+            assert!(!login_scripts[0].append_newline);
+            assert_eq!(
+                login_scripts[0].secret_ref.as_deref(),
+                Some("vault/otp-seed")
+            );
+        }
+        other => panic!("unexpected ssh target: {other:?}"),
+    }
+
+    // Re-opening Local profile populates quoted local_args cleanly.
+    let _ = state.update(Message::OpenEditProfileModal(saved.profiles[0].id.clone()));
+    assert_eq!(state.profile_editor().local_args, "-l -c \"echo hi\"");
+}
+
+#[test]
+fn workspace_launch_initiates_ssh_connect_for_remote_panes() {
+    let dir = TempDir::new().unwrap();
+    let paths = ConfigPaths::from_root(dir.path().to_path_buf());
+    let tpl = WorkspaceTemplate {
+        id: "ws-ssh".to_string(),
+        name: "Remote Cluster".to_string(),
+        description: None,
+        active_tab: 0,
+        tabs: vec![TabLayout {
+            title: Some("Prod Node".to_string()),
+            color: None,
+            pinned: false,
+            focused_pane: 0,
+            zoomed_pane: None,
+            root: LayoutSplitNode::Leaf {
+                session: SessionDescriptor::Remote {
+                    profile_id: None,
+                    host: "127.0.0.1".to_string(),
+                    port: 2222,
+                    username: Some("alice".to_string()),
+                    title: Some("Prod Node".to_string()),
+                    auto_connect_on_startup: true,
+                },
+            },
+        }],
+    };
+    save_workspaces(
+        &paths,
+        &WorkspacesConfig {
+            workspaces: vec![tpl],
+            ..WorkspacesConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut state = boot_test_app(paths).unwrap();
+    let _ = state.update(Message::LaunchWorkspaceTemplate("ws-ssh".to_string()));
+    let sid = state.active_session_id().expect("ssh session created");
+    let slot = state.ssh_session(sid).expect("ssh session slot");
+    assert_eq!(*slot.transport_status(), TransportStatus::Connecting);
+    assert!(state.pending_remote_connects().is_empty());
+}
+

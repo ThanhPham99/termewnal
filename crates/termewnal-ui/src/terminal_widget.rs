@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -129,6 +130,7 @@ pub struct TerminalViewOptions {
     pub highlight_rules: Arc<[CompiledHighlightRule]>,
     pub bell_flash: bool,
     pub ime_enabled: bool,
+    pub alt_is_meta: bool,
 }
 
 impl PartialEq for TerminalViewOptions {
@@ -147,6 +149,7 @@ impl PartialEq for TerminalViewOptions {
             && Arc::ptr_eq(&self.highlight_rules, &other.highlight_rules)
             && self.bell_flash == other.bell_flash
             && self.ime_enabled == other.ime_enabled
+            && self.alt_is_meta == other.alt_is_meta
     }
 }
 
@@ -185,6 +188,7 @@ impl TerminalViewOptions {
             highlight_rules,
             bell_flash,
             ime_enabled,
+            alt_is_meta: cfg.alt_is_meta,
         }
     }
 }
@@ -341,6 +345,13 @@ impl TerminalViewport {
 }
 
 #[derive(Debug, Clone)]
+struct CachedHighlightGrid {
+    snapshot: Arc<TerminalSnapshot>,
+    rules: Arc<[CompiledHighlightRule]>,
+    grid: Arc<[Option<HighlightStyle>]>,
+}
+
+#[derive(Debug, Clone)]
 struct ViewportState {
     focused: bool,
     modifiers: Modifiers,
@@ -353,6 +364,7 @@ struct ViewportState {
     last_click: Option<(Instant, Point, u8)>,
     held_mouse_button: Option<PtyMouseButton>,
     last_motion_cell: Option<(usize, usize)>,
+    highlight_cache: RefCell<Option<CachedHighlightGrid>>,
 }
 
 impl Default for ViewportState {
@@ -369,6 +381,7 @@ impl Default for ViewportState {
             last_click: None,
             held_mouse_button: None,
             last_motion_cell: None,
+            highlight_cache: RefCell::new(None),
         }
     }
 }
@@ -861,8 +874,13 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
                         }
                     }
 
-                    let bytes =
-                        key_event_to_bytes(key, modified_key, *modifiers, text.as_deref());
+                    let bytes = key_event_to_bytes_with_options(
+                        key,
+                        modified_key,
+                        *modifiers,
+                        text.as_deref(),
+                        self.options.alt_is_meta,
+                    );
                     if !bytes.is_empty() {
                         shell.publish(Message::TerminalInput {
                             session_id: self.session_id,
@@ -970,7 +988,43 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
 
         let cols = self.snapshot.cols as usize;
         let rows = self.snapshot.rows as usize;
-        let highlight_grid = compute_highlight_grid(&self.snapshot, &self.options.highlight_rules);
+        let highlight_grid: Arc<[Option<HighlightStyle>]> = {
+            let mut cache = state.highlight_cache.borrow_mut();
+            let hit = cache.as_ref().is_some_and(|c| {
+                Arc::ptr_eq(&c.snapshot, &self.snapshot)
+                    && Arc::ptr_eq(&c.rules, &self.options.highlight_rules)
+            });
+            if !hit {
+                let grid: Arc<[Option<HighlightStyle>]> = Arc::from(compute_highlight_grid(
+                    &self.snapshot,
+                    &self.options.highlight_rules,
+                ));
+                *cache = Some(CachedHighlightGrid {
+                    snapshot: Arc::clone(&self.snapshot),
+                    rules: Arc::clone(&self.options.highlight_rules),
+                    grid,
+                });
+            }
+            Arc::clone(&cache.as_ref().expect("highlight cache populated").grid)
+        };
+        let row_matches: Vec<Vec<usize>> = if self.search_matches.is_empty() || rows == 0 {
+            Vec::new()
+        } else {
+            let first_line = self.snapshot.top_line;
+            let last_line = self.snapshot.top_line + (rows as i32) - 1;
+            let mut indexed = vec![Vec::new(); rows];
+            for (idx, m) in self.search_matches.iter().enumerate() {
+                if m.end.line < first_line || m.start.line > last_line {
+                    continue;
+                }
+                let start_l = m.start.line.max(first_line);
+                let end_l = m.end.line.min(last_line);
+                for line in start_l..=end_l {
+                    indexed[(line - first_line) as usize].push(idx);
+                }
+            }
+            indexed
+        };
         let bold_font = Font {
             weight: iced::font::Weight::Bold,
             ..self.font
@@ -988,6 +1042,7 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
             }
 
             let grid_line = self.snapshot.top_line + row as i32;
+            let matches_for_row: &[usize] = row_matches.get(row).map(Vec::as_slice).unwrap_or(&[]);
             row_bgs.fill(palette.background);
             row_fgs.fill((palette.foreground, false));
             for col in 0..cols {
@@ -998,8 +1053,16 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
                     continue;
                 }
                 let hl = highlight_grid.get(row * cols + col).copied().flatten();
-                let (fg, bg, bold) =
-                    self.resolve_cell_appearance(cell, palette, grid_line, col, row, cols, hl);
+                let (fg, bg, bold) = self.resolve_cell_appearance(
+                    cell,
+                    palette,
+                    grid_line,
+                    col,
+                    row,
+                    cols,
+                    hl,
+                    matches_for_row,
+                );
                 row_bgs[col] = bg;
                 row_fgs[col] = (fg, bold);
                 if cell.flags.contains(CellFlags::WIDE_CHAR) && col + 1 < cols {
@@ -1117,8 +1180,15 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
             && (!is_focused || self.options.cursor_visible)
         {
             let cursor_rect = ime_cursor_anchor_rect(&self.snapshot, inner, cell_size);
+            let cursor_alpha = if !is_focused {
+                0.35
+            } else if matches!(cursor_snap.shape, CursorShape::Block) {
+                0.92
+            } else {
+                0.75
+            };
             let cursor_color = Color {
-                a: if is_focused { 0.75 } else { 0.35 },
+                a: cursor_alpha,
                 ..palette.cursor
             };
 
@@ -1166,9 +1236,52 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
                 Background::Color(cursor_color)
             };
             renderer.fill_quad(quad, fill);
+
+            // Re-render the covered glyph atop a focused solid Block cursor using contrasting color.
+            if is_focused
+                && matches!(cursor_snap.shape, CursorShape::Block)
+                && let Some(cell) = self.snapshot.cell(cursor_snap.col, cursor_snap.row)
+                && cell.c != ' '
+                && cell.c != '\0'
+                && !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                && !cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                let bg_ratio = crate::ui_theme::contrast_ratio(palette.background, palette.cursor);
+                let cursor_fg = if bg_ratio >= 4.5 {
+                    palette.background
+                } else if crate::ui_theme::contrast_ratio(Color::BLACK, palette.cursor)
+                    >= crate::ui_theme::contrast_ratio(Color::WHITE, palette.cursor)
+                {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                };
+                let is_bold = cell.flags.contains(CellFlags::BOLD);
+                let glyph_w = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                    cell_size.width * 2.0
+                } else {
+                    cell_size.width
+                };
+                renderer.fill_text(
+                    Text {
+                        content: cell.c.to_string(),
+                        bounds: Size::new(glyph_w, cell_size.height),
+                        size: Pixels(self.options.font_size),
+                        line_height: LineHeight::Absolute(Pixels(cell_size.height)),
+                        font: if is_bold { bold_font } else { self.font },
+                        align_x: text::Alignment::Left,
+                        align_y: iced::alignment::Vertical::Top,
+                        shaping,
+                        wrapping: Wrapping::None,
+                    },
+                    Point::new(cursor_rect.x, cursor_rect.y),
+                    cursor_fg,
+                    clip_bounds,
+                );
+            }
         }
 
-        // Subtle scrollbar thumb and scrollback offset badge when scrolled up in history.
+        // Subtle scrollbar thumb when history exists (widen when scrolled up for clarity).
         if self.snapshot.history_size > 0 && bounds.height > 24.0 && bounds.width > 20.0 {
             let total_lines = (self.snapshot.history_size + rows).max(1) as f32;
             let track_h = (bounds.height - 8.0).max(12.0);
@@ -1177,12 +1290,13 @@ impl Widget<Message, Theme, iced::Renderer> for TerminalViewport {
                 / self.snapshot.history_size.max(1) as f32)
                 .clamp(0.0, 1.0);
             let thumb_y = bounds.y + 4.0 + (1.0 - scroll_ratio) * (track_h - thumb_h);
-            let thumb_alpha = if self.snapshot.display_offset > 0 { 0.55 } else { 0.22 };
+            let thumb_alpha = if self.snapshot.display_offset > 0 { 0.62 } else { 0.22 };
+            let thumb_w = if self.snapshot.display_offset > 0 { 5.0 } else { 3.0 };
             renderer.fill_quad(
                 Quad {
                     bounds: Rectangle::new(
-                        Point::new(bounds.x + bounds.width - 6.0, thumb_y),
-                        Size::new(3.0, thumb_h),
+                        Point::new(bounds.x + bounds.width - thumb_w - 3.0, thumb_y),
+                        Size::new(thumb_w, thumb_h),
                     ),
                     border: Border {
                         color: Color::TRANSPARENT,
@@ -1277,6 +1391,7 @@ impl TerminalViewport {
         row: usize,
         cols: usize,
         highlight: Option<HighlightStyle>,
+        matches_for_row: &[usize],
     ) -> (Color, Color, bool) {
         let (mut fg, mut bg) = resolve_cell_colors(cell, palette);
         let mut bold = cell.flags.contains(CellFlags::BOLD);
@@ -1293,11 +1408,9 @@ impl TerminalViewport {
             }
         }
 
-        if let Some((idx, _)) = self
-            .search_matches
+        if let Some(&idx) = matches_for_row
             .iter()
-            .enumerate()
-            .find(|(_, m)| m.contains(grid_line, col, cols))
+            .find(|&&idx| self.search_matches[idx].contains(grid_line, col, cols))
         {
             if Some(idx) == self.active_search_match {
                 fg = palette.active_match_fg;
@@ -1592,54 +1705,59 @@ fn measure_cell_size(font: Font, font_size: f32) -> Size {
     Size::new(width, height)
 }
 
-/// Translates an Iced keyboard press event into terminal PTY byte sequences.
+/// Translates an Iced keyboard press event into terminal PTY byte sequences using default `alt_is_meta = true`.
 pub fn key_event_to_bytes(
     key: &Key,
     modified_key: &Key,
     modifiers: Modifiers,
     text: Option<&str>,
 ) -> Vec<u8> {
+    key_event_to_bytes_with_options(key, modified_key, modifiers, text, true)
+}
+
+/// Translates an Iced keyboard press event into terminal PTY byte sequences, honoring `alt_is_meta`.
+pub fn key_event_to_bytes_with_options(
+    key: &Key,
+    modified_key: &Key,
+    modifiers: Modifiers,
+    text: Option<&str>,
+    alt_is_meta: bool,
+) -> Vec<u8> {
     if modifiers.logo() {
         return Vec::new();
     }
 
+    let alt_meta = modifiers.alt() && alt_is_meta;
+
     if modifiers.control()
         && let Some(ctrl_bytes) = control_key_bytes(key, modified_key)
     {
-        return if modifiers.alt() {
-            let mut out = vec![0x1b];
-            out.extend_from_slice(&ctrl_bytes);
-            out
-        } else {
-            ctrl_bytes
-        };
+        return maybe_prepend_esc(ctrl_bytes, alt_meta);
     }
 
     if let Key::Named(named) = key {
-        return named_key_bytes(*named, modifiers);
+        return named_key_bytes(*named, modifiers, alt_meta);
     }
 
     if let Some(txt) = text.filter(|t| !t.is_empty()) {
-        if modifiers.alt() {
-            let mut out = Vec::with_capacity(1 + txt.len());
-            out.push(0x1b);
-            out.extend_from_slice(txt.as_bytes());
-            return out;
-        }
-        return txt.as_bytes().to_vec();
+        return maybe_prepend_esc(txt.as_bytes().to_vec(), alt_meta);
     }
 
     if let Key::Character(c) = modified_key.as_ref() {
-        if modifiers.alt() {
-            let mut out = Vec::with_capacity(1 + c.len());
-            out.push(0x1b);
-            out.extend_from_slice(c.as_bytes());
-            return out;
-        }
-        return c.as_bytes().to_vec();
+        return maybe_prepend_esc(c.as_bytes().to_vec(), alt_meta);
     }
 
     Vec::new()
+}
+
+fn maybe_prepend_esc(bytes: Vec<u8>, prepend: bool) -> Vec<u8> {
+    if !prepend {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(1 + bytes.len());
+    out.push(0x1b);
+    out.extend_from_slice(&bytes);
+    out
 }
 
 fn control_key_bytes(key: &Key, modified_key: &Key) -> Option<Vec<u8>> {
@@ -1665,7 +1783,7 @@ fn control_key_bytes(key: &Key, modified_key: &Key) -> Option<Vec<u8>> {
     Some(vec![byte])
 }
 
-fn named_key_bytes(named: Named, modifiers: Modifiers) -> Vec<u8> {
+fn named_key_bytes(named: Named, modifiers: Modifiers, alt_meta: bool) -> Vec<u8> {
     let mod_param = xterm_modifier_param(modifiers);
     match named {
         Named::Enter => b"\r".to_vec(),
@@ -1676,21 +1794,9 @@ fn named_key_bytes(named: Named, modifiers: Modifiers) -> Vec<u8> {
                 b"\t".to_vec()
             }
         }
-        Named::Backspace => {
-            if modifiers.alt() {
-                b"\x1b\x7f".to_vec()
-            } else {
-                b"\x7f".to_vec()
-            }
-        }
+        Named::Backspace => maybe_prepend_esc(b"\x7f".to_vec(), alt_meta),
         Named::Escape => b"\x1b".to_vec(),
-        Named::Space => {
-            if modifiers.alt() {
-                b"\x1b ".to_vec()
-            } else {
-                b" ".to_vec()
-            }
-        }
+        Named::Space => maybe_prepend_esc(b" ".to_vec(), alt_meta),
         Named::ArrowUp => arrow_seq(b'A', mod_param),
         Named::ArrowDown => arrow_seq(b'B', mod_param),
         Named::ArrowRight => arrow_seq(b'C', mod_param),

@@ -1180,3 +1180,132 @@ async fn initial_retryable_connection_error_auto_reconnects_and_emits_reconnecte
     assert!(saw_connected);
     sup.disconnect();
 }
+
+#[tokio::test]
+async fn post_connect_auth_failure_and_locked_vault_stop_fatally_instead_of_looping() {
+    use termewnal_core::{
+        VaultBackend, VaultConfig,
+        vault::{EncryptedVault, SecretStore, VaultSession},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let kh = temp.path().join("known_hosts");
+
+    // 1. Locked Vault stops immediately as Disconnected (not Reconnecting).
+    let vault_path = temp.path().join("vault.enc");
+    let enc = EncryptedVault::open(&vault_path);
+    enc.initialize("master-pass").expect("init vault");
+    enc.set_secret("ssh/ops", "secret").unwrap();
+    enc.lock();
+    let vault_session = Arc::new(VaultSession::new(
+        VaultConfig {
+            backend: VaultBackend::EncryptedFile,
+            auto_lock_minutes: 30,
+        },
+        Arc::new(termewnal_core::vault::InMemorySecretStore::new()),
+        enc,
+    ));
+
+    let server = spawn_ssh_server().await;
+    record_known_host_path("127.0.0.1", server.addr.port(), &server.host_pubkey, &kh).unwrap();
+
+    let mut cfg = build_connect_config(server.addr.port(), &kh);
+    cfg.auth = SshAuthMethod::Password {
+        vault_secret_ref: Some("ssh/ops".to_string()),
+    };
+    let mut sup_cfg = SupervisorConfig::default();
+    sup_cfg.backoff_min = Duration::from_millis(30);
+    sup_cfg.backoff_max = Duration::from_millis(60);
+
+    let buffer = Arc::new(TerminalBuffer::new(80, 24, 1000));
+    let (sup_locked, mut rx_locked) = ConnectionSupervisor::connect_on_buffer_with_events(
+        cfg.clone(),
+        sup_cfg.clone(),
+        buffer,
+        Some(vault_session.clone()),
+        Arc::new(FixedPasswordInteraction {
+            password: "unused".to_string(),
+        }),
+        Arc::new(OsAgentConnector::default()),
+    );
+
+    let mut saw_reconnecting = false;
+    let mut disconnect_err = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = rx_locked.recv().await {
+            match ev {
+                SupervisorEvent::StatusChanged(s)
+                    if matches!(s.status, TransportStatus::Reconnecting { .. }) =>
+                {
+                    saw_reconnecting = true;
+                }
+                SupervisorEvent::Disconnected { error } => {
+                    disconnect_err = error;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("locked vault must terminate fatally without looping");
+    assert!(!saw_reconnecting);
+    assert!(
+        disconnect_err
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("locked")
+    );
+    sup_locked.disconnect();
+
+    // 2. Post-connect auth failure stops fatally after transport drop instead of spinning.
+    vault_session.unlock("master-pass").unwrap();
+    let buffer2 = Arc::new(TerminalBuffer::new(80, 24, 1000));
+    let (sup_auth, mut rx_auth) = ConnectionSupervisor::connect_on_buffer_with_events(
+        cfg,
+        sup_cfg,
+        buffer2,
+        Some(vault_session.clone()),
+        Arc::new(FixedPasswordInteraction {
+            password: "unused".to_string(),
+        }),
+        Arc::new(OsAgentConnector::default()),
+    );
+
+    // Wait for initial connection.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(ev) = rx_auth.recv().await {
+            if let SupervisorEvent::StatusChanged(s) = ev
+                && matches!(s.status, TransportStatus::Connected { .. })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial connect must succeed");
+
+    // Mutate stored secret to an invalid password and force reconnect via server drop / reconnect.
+    vault_session.set_secret("ssh/ops", "rotated-wrong-password").unwrap();
+    sup_auth.reconnect_now();
+
+    let mut post_connect_err = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx_auth.recv().await {
+            if let SupervisorEvent::Disconnected { error } = ev {
+                post_connect_err = error;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("post-connect auth failure must terminate fatally instead of looping");
+    assert!(
+        post_connect_err
+            .as_deref()
+            .unwrap_or_default()
+            .contains("authentication failed")
+    );
+    sup_auth.disconnect();
+}

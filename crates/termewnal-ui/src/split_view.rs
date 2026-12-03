@@ -20,6 +20,7 @@ use crate::workspace::{
 
 const DIVIDER_HIT_PADDING: f32 = 5.0;
 const PANE_BORDER_WIDTH: f32 = 1.0;
+const PANE_FOCUSED_BORDER_WIDTH: f32 = 2.0;
 
 /// Interactive binary split container rendering two child elements separated by a draggable divider.
 pub struct SplitView<'a> {
@@ -232,6 +233,12 @@ impl Widget<Message, Theme, iced::Renderer> for SplitView<'_> {
                     return;
                 }
             }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hovered {
+                    state.hovered = false;
+                    shell.request_redraw();
+                }
+            }
             _ => {}
         }
 
@@ -364,7 +371,11 @@ impl<'a> PaneFrame<'a> {
 
     fn border_pad(&self) -> f32 {
         if self.show_border || self.broadcast {
-            PANE_BORDER_WIDTH
+            if self.focused {
+                PANE_FOCUSED_BORDER_WIDTH
+            } else {
+                PANE_BORDER_WIDTH
+            }
         } else {
             0.0
         }
@@ -501,7 +512,14 @@ impl Widget<Message, Theme, iced::Renderer> for PaneFrame<'_> {
         let pad = self.border_pad();
         if pad > 0.0 && bounds.intersects(viewport) {
             let border_color = if self.broadcast {
-                self.chrome.danger
+                if self.focused {
+                    self.chrome.danger
+                } else {
+                    Color {
+                        a: 0.45,
+                        ..self.chrome.danger
+                    }
+                }
             } else if self.focused {
                 self.chrome.accent
             } else {
@@ -573,6 +591,7 @@ pub struct ShortcutInterceptor<'a> {
     palette_open: bool,
     capturing_shortcut: bool,
     remote_editor_open: bool,
+    modal_open: bool,
     resolver: std::sync::Arc<termewnal_core::KeybindingResolver>,
     pending_chords: Vec<termewnal_core::KeyChord>,
     content: Element<'a, Message, Theme, iced::Renderer>,
@@ -639,12 +658,40 @@ impl<'a> ShortcutInterceptor<'a> {
         resolver: std::sync::Arc<termewnal_core::KeybindingResolver>,
         pending_chords: Vec<termewnal_core::KeyChord>,
     ) -> Element<'a, Message, Theme, iced::Renderer> {
+        Self::with_keybindings_and_overlay_state(
+            content,
+            active_tab,
+            active_session,
+            palette_open,
+            capturing_shortcut,
+            remote_editor_open,
+            false,
+            resolver,
+            pending_chords,
+        )
+    }
+
+    /// Wraps `content` with dynamic [`KeybindingResolver`], multi-chord prefix, capture, Remote File
+    /// Editor isolation, and general overlay modal shortcut suppression.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_keybindings_and_overlay_state(
+        content: Element<'a, Message, Theme, iced::Renderer>,
+        active_tab: Option<TabId>,
+        active_session: Option<crate::app::SessionId>,
+        palette_open: bool,
+        capturing_shortcut: bool,
+        remote_editor_open: bool,
+        modal_open: bool,
+        resolver: std::sync::Arc<termewnal_core::KeybindingResolver>,
+        pending_chords: Vec<termewnal_core::KeyChord>,
+    ) -> Element<'a, Message, Theme, iced::Renderer> {
         Element::new(Self {
             active_tab,
             active_session,
             palette_open,
             capturing_shortcut,
             remote_editor_open,
+            modal_open,
             resolver,
             pending_chords,
             content,
@@ -735,6 +782,7 @@ impl Widget<Message, Theme, iced::Renderer> for ShortcutInterceptor<'_> {
                     return;
                 }
             } else if !self.palette_open
+                && !self.modal_open
                 && let Some(chord) = crate::keybinding_bridge::iced_key_to_chord(
                     key,
                     Some(modified_key),

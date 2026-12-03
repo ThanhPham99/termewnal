@@ -1438,21 +1438,39 @@ impl TransferQueue {
         local_path: PathBuf,
         remote_path: String,
     ) -> Result<DirectoryTransferSummary, SshError> {
+        let (summary, _empty_batch) =
+            self.enqueue_upload_path_internal(endpoint, local_path, remote_path, true)?;
+        Ok(summary)
+    }
+
+    fn enqueue_upload_path_internal(
+        &self,
+        endpoint: SftpEndpoint,
+        local_path: PathBuf,
+        remote_path: String,
+        spawn_empty_dirs: bool,
+    ) -> Result<(DirectoryTransferSummary, Option<Arc<UploadDirBatch>>), SshError> {
         let follow_symlinks = self.transfer_config().follow_symlinks;
         let lstat = fs::symlink_metadata(&local_path)?;
         if lstat.file_type().is_symlink() && !follow_symlinks {
-            return Ok(DirectoryTransferSummary {
-                skipped_symlinks: vec![local_path.to_string_lossy().into_owned()],
-                ..Default::default()
-            });
+            return Ok((
+                DirectoryTransferSummary {
+                    skipped_symlinks: vec![local_path.to_string_lossy().into_owned()],
+                    ..Default::default()
+                },
+                None,
+            ));
         }
         let meta = fs::metadata(&local_path)?;
         if !meta.is_dir() {
             let id = self.enqueue_upload(endpoint, local_path, remote_path);
-            return Ok(DirectoryTransferSummary {
-                transfer_ids: vec![id],
-                ..Default::default()
-            });
+            return Ok((
+                DirectoryTransferSummary {
+                    transfer_ids: vec![id],
+                    ..Default::default()
+                },
+                None,
+            ));
         }
         let plan = collect_local_dir_plan(&local_path, &remote_path, follow_symlinks)?;
         let created_dir_count = plan.dirs.len();
@@ -1463,7 +1481,8 @@ impl TransferQueue {
         let batch = Arc::new(UploadDirBatch::new(plan.dirs, &ids));
 
         if plan.files.is_empty() {
-            if created_dir_count > 0
+            if spawn_empty_dirs
+                && created_dir_count > 0
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let sftp_mgr = self.inner.sftp.clone();
@@ -1479,13 +1498,16 @@ impl TransferQueue {
                     }
                 });
             }
-            return Ok(DirectoryTransferSummary {
-                transfer_ids: Vec::new(),
-                created_dir_count,
-                skipped_symlinks,
-                skipped_symlink_loops,
-                permission_notices: Vec::new(),
-            });
+            return Ok((
+                DirectoryTransferSummary {
+                    transfer_ids: Vec::new(),
+                    created_dir_count,
+                    skipped_symlinks,
+                    skipped_symlink_loops,
+                    permission_notices: Vec::new(),
+                },
+                (!spawn_empty_dirs && created_dir_count > 0).then_some(batch),
+            ));
         }
 
         let mut new_entries = Vec::with_capacity(plan.files.len());
@@ -1550,13 +1572,16 @@ impl TransferQueue {
             self.spawn_worker_if_runtime(id, generation);
         }
 
-        Ok(DirectoryTransferSummary {
-            transfer_ids: ids,
-            created_dir_count,
-            skipped_symlinks,
-            skipped_symlink_loops,
-            permission_notices: Vec::new(),
-        })
+        Ok((
+            DirectoryTransferSummary {
+                transfer_ids: ids,
+                created_dir_count,
+                skipped_symlinks,
+                skipped_symlink_loops,
+                permission_notices: Vec::new(),
+            },
+            None,
+        ))
     }
 
     /// Recursively traverses `local_dir` and enqueues all non-skipped files for upload to `remote_dir`,
@@ -1567,12 +1592,9 @@ impl TransferQueue {
         local_dir: PathBuf,
         remote_dir: String,
     ) -> Result<DirectoryTransferSummary, SshError> {
-        let mut summary =
-            self.enqueue_upload_path(endpoint.clone(), local_dir.clone(), remote_dir.clone())?;
-        if summary.transfer_ids.is_empty() && summary.created_dir_count > 0 {
-            let follow = self.transfer_config().follow_symlinks;
-            let plan = collect_local_dir_plan(&local_dir, &remote_dir, follow)?;
-            let batch = UploadDirBatch::new(plan.dirs, &[]);
+        let (mut summary, empty_batch) =
+            self.enqueue_upload_path_internal(endpoint.clone(), local_dir, remote_dir, false)?;
+        if let Some(batch) = empty_batch {
             let acquired = self.inner.sftp.acquire_transfer_session(&endpoint).await?;
             batch.ensure_dirs_created(&acquired.session).await?;
             summary.permission_notices = batch
@@ -2045,10 +2067,16 @@ impl TransferQueue {
 
     /// Cancels all non-terminal `Transfer`s (invoked on Stop & Quit).
     pub fn cancel_all(&self) {
+        let mut parts_to_remove = Vec::new();
         let snap = {
             let mut entries = self.inner.entries.lock().expect("entries mutex poisoned");
             for entry in entries.iter_mut() {
                 if !entry.snapshot.status.is_terminal() {
+                    if entry.snapshot.direction == TransferDirection::Download
+                        && entry.snapshot.using_part_file
+                    {
+                        parts_to_remove.push(local_part_path_for(&entry.snapshot.local_path));
+                    }
                     let _ = entry.control_tx.send(ControlSignal::Cancel);
                     entry.snapshot.status = TransferStatus::Cancelled;
                     entry.snapshot.pending_conflict = None;
@@ -2057,6 +2085,9 @@ impl TransferQueue {
             }
             build_queue_snapshot(&entries)
         };
+        for part in parts_to_remove {
+            let _ = fs::remove_file(part);
+        }
         self.publish_snapshot(snap);
     }
 

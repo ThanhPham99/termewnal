@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use termewnal_core::vault::{InMemorySecretStore, SecretStore};
 use termewnal_core::{LoginScriptStep, SshAuthMethod, SshProxyConfig, SshProxyKind};
 use termewnal_pty::TerminalBuffer;
-use termewnal_ssh::proxy_cmd::expand_proxy_command;
+use termewnal_ssh::proxy_cmd::{ProxyCommandStream, expand_proxy_command, expand_proxy_command_safe};
 use termewnal_ssh::{
     BoxFuture, ConnectionSupervisor, HostKeyDecision, HostKeyPrompt,
     KeyboardInteractiveChallenge, OsAgentConnector, SshConnectConfig, SshInteractionHandler,
@@ -1098,4 +1098,50 @@ async fn socks5_and_http_connect_proxies_establish_authenticated_ssh_transport()
 
     socks_handle.abort();
     http_handle.abort();
+}
+
+#[tokio::test]
+async fn proxy_command_safe_rejects_shell_injection_and_captures_stderr() {
+    assert_eq!(
+        expand_proxy_command_safe("nc -X 5 %h %p %r %%", "bastion.internal", 2222, "alice")
+            .unwrap(),
+        "nc -X 5 bastion.internal 2222 alice %"
+    );
+    assert_eq!(
+        expand_proxy_command_safe("nc %h %p", "::1", 22, "").unwrap(),
+        "nc ::1 22"
+    );
+    assert!(
+        expand_proxy_command_safe("nc %h %p", "evil;rm -rf /", 22, "alice").is_err(),
+        "host shell injection must be rejected"
+    );
+    assert!(
+        expand_proxy_command_safe("nc %h %p %r", "host.internal", 22, "$(whoami)").is_err(),
+        "username shell injection must be rejected"
+    );
+    assert!(
+        expand_proxy_command_safe("nc %h %p", "bad`id`", 22, "alice").is_err(),
+        "backticks in host must be rejected"
+    );
+
+    #[cfg(unix)]
+    {
+        let mut stream = ProxyCommandStream::spawn(
+            "echo proxy-diag-boom >&2; exit 2",
+            "host.internal",
+            22,
+            "alice",
+        )
+        .expect("spawn diagnostic ProxyCommand");
+        let mut buf = [0u8; 64];
+        let err = stream
+            .read(&mut buf)
+            .await
+            .expect_err("immediate exit with stderr must return error");
+        assert!(
+            err.to_string().contains("proxy-diag-boom"),
+            "expected stderr in read error, got {err}"
+        );
+        assert!(stream.stderr_tail().contains("proxy-diag-boom"));
+    }
 }

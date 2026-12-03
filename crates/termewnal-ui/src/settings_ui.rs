@@ -1,24 +1,25 @@
 //! Tabby-inspired Settings modal (`Ctrl+,`) for live Appearance, Terminal, Keybindings,
 //! Output Highlights, SSH/SFTP, and Vault config.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 use termewnal_core::{
     AppConfig, BellBehavior, BuiltinTheme, CursorStyle, HighlightRule, KeyAction, KeySequence,
-    RgbColor, RightClickAction, SyncProviderKind, TabBarPosition, ThemeOverrides, ThemePalette,
-    TransferConflictPolicy, VaultBackend, VaultSession,
+    QuakeEdge, RgbColor, RightClickAction, SyncProviderKind, TabBarPosition, ThemeOverrides,
+    ThemePalette, TransferConflictPolicy, VaultBackend, VaultSession,
 };
 use termewnal_pty::compile_highlight_rules;
+use zeroize::Zeroize;
 
 use crate::app::Message;
 use crate::ui_theme::{
-    ChromePalette, FONT_BODY, FONT_META, FONT_SUBHEAD, PillTone, apple_checkbox, form_line,
-    hairline_h, hairline_v, modal_body_height, modal_card_style, modal_overlay, modal_width,
-    mono_font, pill_button_style, settings_nav_pill_style, status_dot, styled_input_style,
-    tab_bar_button_style, tabby_scrollable_style, ui_font, ui_font_medium,
+    ChromePalette, FONT_BODY, FONT_META, FONT_SUBHEAD, PillTone, apple_checkbox, badge_pill,
+    form_line, hairline_h, hairline_v, modal_body_height, modal_card_style, modal_overlay,
+    modal_width, mono_font, pill_button_style, settings_nav_pill_style, status_dot,
+    styled_input_style, tab_bar_button_style, tabby_scrollable_style, ui_font, ui_font_medium,
 };
 
 const SETTINGS_MODAL_WIDTH: f32 = 940.0;
@@ -85,6 +86,7 @@ pub struct SettingsUiState {
     keepalive_interval_text: String,
     keepalive_missed_text: String,
     auto_lock_text: String,
+    quake_size_text: String,
     override_bg: String,
     override_fg: String,
     override_cursor: String,
@@ -93,6 +95,7 @@ pub struct SettingsUiState {
     keybinding_filter: String,
     keybinding_drafts: BTreeMap<KeyAction, String>,
     capture_keybinding: Option<KeyAction>,
+    confirm_reset_all_keybindings: bool,
     highlight_new_name: String,
     highlight_new_pattern: String,
     highlight_new_fg: String,
@@ -106,6 +109,10 @@ pub struct SettingsUiState {
     sync_token_draft: String,
     sync_passphrase_draft: String,
     sync_status_notice: Option<String>,
+    sync_status_is_error: bool,
+    vault_unlock_draft: String,
+    vault_rotate_old: String,
+    vault_rotate_new: String,
     error: Option<String>,
     saved_notice: Option<String>,
 }
@@ -131,6 +138,23 @@ impl SettingsUiState {
         self.capture_keybinding
     }
 
+    /// Returns `true` when the open Settings modal has edits differing from `origin`.
+    pub fn has_unsaved_changes(&self, origin: Option<&AppConfig>) -> bool {
+        let Some(orig) = origin else {
+            return false;
+        };
+        self.draft != *orig
+            || self.font_size_text != format!("{:.0}", orig.terminal.font_size)
+            || self.opacity_text != format!("{:.2}", orig.terminal.window_opacity)
+            || self.scrollback_text != orig.terminal.scrollback_lines.to_string()
+            || self.keepalive_interval_text != orig.keepalive_interval_secs.to_string()
+            || self.keepalive_missed_text != orig.keepalive_max_missed.to_string()
+            || self.auto_lock_text != orig.vault.auto_lock_minutes.to_string()
+            || self.quake_size_text != orig.quake.size_percent.to_string()
+            || !self.sync_token_draft.is_empty()
+            || !self.sync_passphrase_draft.is_empty()
+    }
+
     /// Opens the modal initialized from `config`.
     pub fn open_with(&mut self, config: &AppConfig) {
         self.open = true;
@@ -144,6 +168,12 @@ impl SettingsUiState {
     pub fn close(&mut self) {
         self.open = false;
         self.capture_keybinding = None;
+        self.confirm_reset_all_keybindings = false;
+        self.sync_token_draft.zeroize();
+        self.sync_passphrase_draft.zeroize();
+        self.vault_unlock_draft.zeroize();
+        self.vault_rotate_old.zeroize();
+        self.vault_rotate_new.zeroize();
         self.error = None;
         self.saved_notice = None;
     }
@@ -169,6 +199,7 @@ impl SettingsUiState {
         self.keepalive_interval_text = config.keepalive_interval_secs.to_string();
         self.keepalive_missed_text = config.keepalive_max_missed.to_string();
         self.auto_lock_text = config.vault.auto_lock_minutes.to_string();
+        self.quake_size_text = config.quake.size_percent.to_string();
         self.override_bg = config
             .terminal
             .theme_overrides
@@ -222,6 +253,7 @@ impl SettingsUiState {
     pub fn set_tab(&mut self, tab: SettingsTab) {
         self.active_tab = tab;
         self.capture_keybinding = None;
+        self.confirm_reset_all_keybindings = false;
         self.error = None;
     }
 
@@ -338,6 +370,36 @@ impl SettingsUiState {
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool) {
         self.draft.tray.minimize_to_tray = enabled;
+        self.saved_notice = None;
+    }
+
+    pub fn set_tray_show_notifications(&mut self, enabled: bool) {
+        self.draft.tray.show_notifications = enabled;
+        self.saved_notice = None;
+    }
+
+    pub fn set_quake_enabled(&mut self, enabled: bool) {
+        self.draft.quake.enabled = enabled;
+        self.saved_notice = None;
+    }
+
+    pub fn set_quake_edge(&mut self, edge: QuakeEdge) {
+        self.draft.quake.edge = edge;
+        self.saved_notice = None;
+    }
+
+    pub fn set_quake_size_text(&mut self, value: String) {
+        self.quake_size_text = value;
+        self.saved_notice = None;
+    }
+
+    pub fn set_quake_hotkey(&mut self, value: String) {
+        self.draft.quake.hotkey = value;
+        self.saved_notice = None;
+    }
+
+    pub fn set_quake_hide_on_blur(&mut self, enabled: bool) {
+        self.draft.quake.hide_on_blur = enabled;
         self.saved_notice = None;
     }
 
@@ -492,8 +554,38 @@ impl SettingsUiState {
         self.saved_notice = None;
     }
 
+    pub fn request_reset_all_keybindings(&mut self) {
+        self.confirm_reset_all_keybindings = true;
+    }
+
+    pub fn cancel_reset_all_keybindings(&mut self) {
+        self.confirm_reset_all_keybindings = false;
+    }
+
+    /// Returns all [`KeyAction`]s whose normalized non-empty shortcut collides with another action.
+    pub fn keybinding_conflicts(&self) -> BTreeSet<KeyAction> {
+        let mut by_chord: BTreeMap<String, Vec<KeyAction>> = BTreeMap::new();
+        for (&action, raw) in &self.keybinding_drafts {
+            let mut seen_for_action = BTreeSet::new();
+            for part in raw.split(',') {
+                let norm = part.trim().to_ascii_lowercase();
+                if !norm.is_empty() && seen_for_action.insert(norm.clone()) {
+                    by_chord.entry(norm).or_default().push(action);
+                }
+            }
+        }
+        let mut conflicts = BTreeSet::new();
+        for actions in by_chord.values() {
+            if actions.len() > 1 {
+                conflicts.extend(actions.iter().copied());
+            }
+        }
+        conflicts
+    }
+
     pub fn reset_all_keybindings(&mut self) {
         self.capture_keybinding = None;
+        self.confirm_reset_all_keybindings = false;
         self.draft.keybindings.bindings.clear();
         self.sync_keybinding_drafts();
         self.error = None;
@@ -539,16 +631,22 @@ impl SettingsUiState {
         let foreground = if fg_raw.is_empty() {
             None
         } else {
-            let parsed = RgbColor::from_hex(fg_raw)
-                .ok_or_else(|| format!("Invalid foreground hex color '{fg_raw}'"))?;
+            let Some(parsed) = RgbColor::from_hex(fg_raw) else {
+                let msg = format!("Invalid foreground hex color '{fg_raw}'");
+                self.error = Some(msg.clone());
+                return Err(msg);
+            };
             Some(parsed.to_hex())
         };
         let bg_raw = self.highlight_new_bg.trim();
         let background = if bg_raw.is_empty() {
             None
         } else {
-            let parsed = RgbColor::from_hex(bg_raw)
-                .ok_or_else(|| format!("Invalid background hex color '{bg_raw}'"))?;
+            let Some(parsed) = RgbColor::from_hex(bg_raw) else {
+                let msg = format!("Invalid background hex color '{bg_raw}'");
+                self.error = Some(msg.clone());
+                return Err(msg);
+            };
             Some(parsed.to_hex())
         };
         if foreground.is_none() && background.is_none() && !self.highlight_new_bold {
@@ -566,9 +664,19 @@ impl SettingsUiState {
                 trimmed.to_string()
             }
         };
-        let idx = self.draft.terminal.highlight_rules.len() + 1;
+        let id = (1_usize..)
+            .map(|n| format!("hl-{n}"))
+            .find(|cand| {
+                !self
+                    .draft
+                    .terminal
+                    .highlight_rules
+                    .iter()
+                    .any(|r| r.id == *cand)
+            })
+            .expect("infinite range yields unique highlight rule id");
         let candidate = HighlightRule {
-            id: format!("hl-{idx}-{}", pattern.len()),
+            id,
             name,
             pattern,
             foreground,
@@ -723,10 +831,20 @@ impl SettingsUiState {
 
     pub fn set_sync_status_notice(&mut self, notice: Option<String>) {
         self.sync_status_notice = notice;
+        self.sync_status_is_error = false;
+    }
+
+    pub fn set_sync_status_error(&mut self, err: String) {
+        self.sync_status_notice = Some(err);
+        self.sync_status_is_error = true;
     }
 
     pub fn sync_status_notice(&self) -> Option<&str> {
         self.sync_status_notice.as_deref()
+    }
+
+    pub fn sync_status_is_error(&self) -> bool {
+        self.sync_status_is_error
     }
 
     pub fn set_sync_vault_token_ref(&mut self, value: Option<String>) {
@@ -734,7 +852,43 @@ impl SettingsUiState {
     }
 
     pub fn clear_sync_token_draft(&mut self) {
-        self.sync_token_draft.clear();
+        self.sync_token_draft.zeroize();
+    }
+
+    pub fn vault_unlock_draft(&self) -> &str {
+        &self.vault_unlock_draft
+    }
+
+    pub fn set_vault_unlock_draft(&mut self, value: String) {
+        self.vault_unlock_draft = value;
+        self.error = None;
+    }
+
+    pub fn clear_vault_unlock_draft(&mut self) {
+        self.vault_unlock_draft.zeroize();
+    }
+
+    pub fn vault_rotate_old(&self) -> &str {
+        &self.vault_rotate_old
+    }
+
+    pub fn set_vault_rotate_old(&mut self, value: String) {
+        self.vault_rotate_old = value;
+        self.error = None;
+    }
+
+    pub fn vault_rotate_new(&self) -> &str {
+        &self.vault_rotate_new
+    }
+
+    pub fn set_vault_rotate_new(&mut self, value: String) {
+        self.vault_rotate_new = value;
+        self.error = None;
+    }
+
+    pub fn clear_vault_rotate_drafts(&mut self) {
+        self.vault_rotate_old.zeroize();
+        self.vault_rotate_new.zeroize();
     }
 
     /// Returns the active validation or persistence error message, if any.
@@ -800,6 +954,20 @@ impl SettingsUiState {
             .parse()
             .map_err(|_| "Vault auto-lock timeout must be a non-negative integer (minutes)".to_string())?;
 
+        let quake_size_percent: u8 = self
+            .quake_size_text
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v| (15..=95).contains(v))
+            .ok_or_else(|| "Quake size (%) must be a whole number between 15 and 95".to_string())?;
+
+        let quake_hotkey = self.draft.quake.hotkey.trim().to_string();
+        if self.draft.quake.enabled && !quake_hotkey.is_empty() {
+            crate::quake_and_tray::parse_global_hotkey(&quake_hotkey)
+                .map_err(|err| format!("Invalid Quake global hotkey: {err}"))?;
+        }
+
         let validate_hex = |label: &str, raw: &str| -> Result<Option<String>, String> {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -852,6 +1020,12 @@ impl SettingsUiState {
         cfg.keepalive_interval_secs = keepalive_interval_secs;
         cfg.keepalive_max_missed = keepalive_max_missed;
         cfg.vault.auto_lock_minutes = auto_lock_minutes;
+        cfg.quake.size_percent = quake_size_percent;
+        cfg.quake.hotkey = if quake_hotkey.is_empty() {
+            AppConfig::default().quake.hotkey
+        } else {
+            quake_hotkey
+        };
         cfg.keybindings = keybindings;
         self.draft = cfg.clone();
         self.error = None;
@@ -865,6 +1039,29 @@ impl SettingsUiState {
         vault: &VaultSession,
         window_width: f32,
         window_height: f32,
+    ) -> Option<Element<'a, Message, Theme, iced::Renderer>> {
+        self.view_responsive_with_context(
+            palette,
+            vault,
+            window_width,
+            window_height,
+            None,
+            None,
+            false,
+        )
+    }
+
+    /// Renders the Settings modal showing the active config path, dynamic shortcut hint, and unsaved status.
+    #[allow(clippy::too_many_arguments)]
+    pub fn view_responsive_with_context<'a>(
+        &'a self,
+        palette: &ThemePalette,
+        vault: &VaultSession,
+        window_width: f32,
+        window_height: f32,
+        config_path: Option<&Path>,
+        open_shortcut: Option<&str>,
+        has_unsaved_changes: bool,
     ) -> Option<Element<'a, Message, Theme, iced::Renderer>> {
         if !self.open {
             return None;
@@ -1057,21 +1254,42 @@ impl SettingsUiState {
             text(err.as_str())
                 .size(FONT_BODY)
                 .color(chrome.danger)
-                .wrapping(text::Wrapping::None)
                 .into()
         } else if let Some(notice) = &self.saved_notice {
             text(notice.as_str())
                 .size(FONT_BODY)
                 .color(chrome.success)
-                .wrapping(text::Wrapping::None)
                 .into()
         } else {
-            text("~/.config/termewnal/config.toml (Ctrl+,)")
-                .size(FONT_META)
-                .font(mono_font())
-                .color(chrome.text_muted)
-                .wrapping(text::Wrapping::None)
-                .into()
+            let path_label = config_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "config.toml".to_string());
+            let shortcut_suffix = open_shortcut
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let path_text = container(
+                text(format!("{path_label}{shortcut_suffix}"))
+                    .size(FONT_META)
+                    .font(mono_font())
+                    .color(chrome.text_muted)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true);
+            let mut footer_info = row![path_text]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+            if has_unsaved_changes {
+                footer_info = footer_info.push(badge_pill(
+                    "Unsaved",
+                    chrome.warning,
+                    chrome.warning_soft,
+                    Color::TRANSPARENT,
+                ));
+            }
+            footer_info.into()
         };
         let footer_actions = row![
             button(text("Cancel").size(FONT_BODY))
@@ -1556,11 +1774,104 @@ impl SettingsUiState {
             hairline_h(chrome),
             form_line(
                 "Close to tray",
-                Some("Minimize to tray instead of quitting when closing the last window"),
+                Some(if cfg!(target_os = "linux") {
+                    "Minimize to tray instead of quitting when closing the last window"
+                } else {
+                    "Linux-only desktop tray backend; closing the last window quits on this platform"
+                }),
                 apple_checkbox(
                     self.draft.tray.minimize_to_tray,
                     "Minimize to tray on close",
                     Message::SettingsMinimizeToTrayToggled,
+                    chrome,
+                ),
+                compact_form,
+                chrome,
+            ),
+            hairline_h(chrome),
+            form_line(
+                "Tray notifications",
+                Some("Allow desktop notification banners from tray alerts"),
+                apple_checkbox(
+                    self.draft.tray.show_notifications,
+                    "Show tray notifications",
+                    Message::SettingsTrayNotificationsToggled,
+                    chrome,
+                ),
+                compact_form,
+                chrome,
+            ),
+            hairline_h(chrome),
+            form_line(
+                "Quake Console",
+                Some("Enable global drop-down Quake terminal window"),
+                apple_checkbox(
+                    self.draft.quake.enabled,
+                    "Enable Quake Console",
+                    Message::SettingsQuakeEnabledToggled,
+                    chrome,
+                ),
+                compact_form,
+                chrome,
+            ),
+            form_line(
+                "Quake Edge",
+                Some("Screen edge to dock the Quake window"),
+                row(
+                    [
+                        ("Top", QuakeEdge::Top),
+                        ("Bottom", QuakeEdge::Bottom),
+                        ("Left", QuakeEdge::Left),
+                        ("Right", QuakeEdge::Right),
+                    ]
+                    .into_iter()
+                    .map(|(label, edge)| {
+                        let active = self.draft.quake.edge == edge;
+                        button(text(label).size(12.0))
+                            .padding([5, 10])
+                            .style(settings_nav_pill_style(chrome, active))
+                            .on_press(Message::SettingsQuakeEdgeSelected(edge))
+                            .into()
+                    }),
+                )
+                .spacing(6)
+                .into(),
+                compact_form,
+                chrome,
+            ),
+            form_line(
+                "Quake Size (%)",
+                Some("Percentage of screen height/width occupied (15–95)"),
+                text_input("45", &self.quake_size_text)
+                    .on_input(Message::SettingsQuakeSizeChanged)
+                    .size(12)
+                    .padding([6, 10])
+                    .style(styled_input_style(chrome))
+                    .width(Length::Fixed(90.0))
+                    .into(),
+                compact_form,
+                chrome,
+            ),
+            form_line(
+                "Quake Global Hotkey",
+                Some("Global shortcut (e.g. Ctrl+Alt+T or Ctrl+Shift+Space)"),
+                text_input("Ctrl+Alt+T", &self.draft.quake.hotkey)
+                    .on_input(Message::SettingsQuakeHotkeyChanged)
+                    .size(12)
+                    .padding([6, 10])
+                    .style(styled_input_style(chrome))
+                    .width(Length::Fixed(200.0))
+                    .into(),
+                compact_form,
+                chrome,
+            ),
+            form_line(
+                "Quake Auto-Hide",
+                Some("Hide Quake Console when another window gains focus"),
+                apple_checkbox(
+                    self.draft.quake.hide_on_blur,
+                    "Hide Quake Console on focus loss",
+                    Message::SettingsQuakeHideOnBlurToggled,
                     chrome,
                 ),
                 compact_form,
@@ -1779,20 +2090,40 @@ impl SettingsUiState {
         compact_form: bool,
     ) -> Element<'_, Message, Theme, iced::Renderer> {
         let filter_lower = self.keybinding_filter.trim().to_ascii_lowercase();
-        let top_controls = row![
+        let conflicts = self.keybinding_conflicts();
+        let mut top_controls = row![
             text_input("Filter hotkeys...", &self.keybinding_filter)
                 .on_input(Message::SettingsKeybindingFilterChanged)
                 .size(FONT_BODY)
                 .padding([6, 10])
                 .style(styled_input_style(chrome))
                 .width(Length::Fill),
-            button(text("Reset All").size(FONT_META))
-                .padding([6, 12])
-                .style(pill_button_style(chrome, PillTone::Subtle))
-                .on_press(Message::SettingsResetAllKeybindings),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+
+        if self.confirm_reset_all_keybindings {
+            top_controls = top_controls
+                .push(
+                    button(text("Confirm Reset All").size(FONT_META).font(ui_font_medium()))
+                        .padding([6, 12])
+                        .style(pill_button_style(chrome, PillTone::Danger))
+                        .on_press(Message::SettingsResetAllKeybindings),
+                )
+                .push(
+                    button(text("Cancel").size(FONT_META))
+                        .padding([6, 10])
+                        .style(pill_button_style(chrome, PillTone::Subtle))
+                        .on_press(Message::SettingsCancelResetAllKeybindings),
+                );
+        } else {
+            top_controls = top_controls.push(
+                button(text("Reset All").size(FONT_META))
+                    .padding([6, 12])
+                    .style(pill_button_style(chrome, PillTone::Subtle))
+                    .on_press(Message::SettingsRequestResetAllKeybindings),
+            );
+        }
 
         let mut list = column![].spacing(4);
         let mut shown = 0usize;
@@ -1846,21 +2177,29 @@ impl SettingsUiState {
                 .style(tab_bar_button_style(chrome, false, false))
                 .on_press(Message::SettingsResetKeybinding(action));
 
+            let is_conflict = conflicts.contains(&action);
             let row_el: Element<'_, Message, Theme, iced::Renderer> = if compact_form {
+                let mut meta_row = row![
+                    text(action.category())
+                        .size(FONT_META)
+                        .color(chrome.text_muted),
+                    text("/").size(FONT_META).color(chrome.text_muted),
+                    text(action.label())
+                        .size(FONT_BODY)
+                        .color(chrome.text_primary),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if is_conflict {
+                    meta_row = meta_row.push(badge_pill(
+                        "Conflict",
+                        chrome.warning,
+                        chrome.warning_soft,
+                        Color::TRANSPARENT,
+                    ));
+                }
                 column![
-                    row![
-                        text(action.category())
-                            .size(FONT_META)
-                            .color(chrome.text_muted),
-                        text("/").size(FONT_META).color(chrome.text_muted),
-                        text(action.label())
-                            .size(FONT_BODY)
-                            .color(chrome.text_primary),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                    .wrap()
-                    .vertical_spacing(2),
+                    meta_row.wrap().vertical_spacing(2),
                     row![
                         input.width(Length::Fill),
                         record_btn,
@@ -1872,11 +2211,24 @@ impl SettingsUiState {
                 .spacing(6)
                 .into()
             } else {
+                let mut label_top = row![
+                    text(action.label())
+                        .size(FONT_BODY)
+                        .color(chrome.text_primary),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if is_conflict {
+                    label_top = label_top.push(badge_pill(
+                        "Conflict",
+                        chrome.warning,
+                        chrome.warning_soft,
+                        Color::TRANSPARENT,
+                    ));
+                }
                 row![
                     column![
-                        text(action.label())
-                            .size(FONT_BODY)
-                            .color(chrome.text_primary),
+                        label_top,
                         text(action.category())
                             .size(FONT_META)
                             .color(chrome.text_muted),
@@ -1978,45 +2330,50 @@ impl SettingsUiState {
             .into()
         };
 
+        let highlight_left = row![
+            text_input("FG #ff5555", &self.highlight_new_fg)
+                .on_input(Message::SettingsHighlightFgChanged)
+                .font(mono_font())
+                .size(FONT_META)
+                .padding([5, 9])
+                .style(styled_input_style(chrome))
+                .width(Length::Fixed(108.0)),
+            text_input("BG #331111", &self.highlight_new_bg)
+                .on_input(Message::SettingsHighlightBgChanged)
+                .font(mono_font())
+                .size(FONT_META)
+                .padding([5, 9])
+                .style(styled_input_style(chrome))
+                .width(Length::Fixed(108.0)),
+            apple_checkbox(
+                self.highlight_new_bold,
+                "Bold",
+                Message::SettingsHighlightBoldToggled,
+                chrome,
+            ),
+            apple_checkbox(
+                self.highlight_new_case_insensitive,
+                "Ignore case",
+                Message::SettingsHighlightCaseToggled,
+                chrome,
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(6);
+
         let add_form = column![
             name_pattern_row,
             row![
-                text_input("FG #ff5555", &self.highlight_new_fg)
-                    .on_input(Message::SettingsHighlightFgChanged)
-                    .font(mono_font())
-                    .size(FONT_META)
-                    .padding([5, 9])
-                    .style(styled_input_style(chrome))
-                    .width(Length::Fixed(108.0)),
-                text_input("BG #331111", &self.highlight_new_bg)
-                    .on_input(Message::SettingsHighlightBgChanged)
-                    .font(mono_font())
-                    .size(FONT_META)
-                    .padding([5, 9])
-                    .style(styled_input_style(chrome))
-                    .width(Length::Fixed(108.0)),
-                apple_checkbox(
-                    self.highlight_new_bold,
-                    "Bold",
-                    Message::SettingsHighlightBoldToggled,
-                    chrome,
-                ),
-                apple_checkbox(
-                    self.highlight_new_case_insensitive,
-                    "Ignore case",
-                    Message::SettingsHighlightCaseToggled,
-                    chrome,
-                ),
-                space::horizontal(),
+                container(highlight_left).width(Length::Fill),
                 button(text("Add Rule").size(FONT_BODY).font(ui_font_medium()))
                     .padding([6, 14])
                     .style(pill_button_style(chrome, PillTone::Primary))
                     .on_press(Message::SettingsAddHighlightRule),
             ]
             .spacing(10)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(6),
+            .align_y(Alignment::Center),
         ]
         .spacing(8);
 
@@ -2302,7 +2659,7 @@ impl SettingsUiState {
             row![keyring_card, encrypted_card].spacing(8).into()
         };
 
-        column![
+        let mut vault_col = column![
             section_heading("Vault", "Passwords and passphrases are never stored in TOML", chrome),
             status_row.wrap().vertical_spacing(6),
             backend_choices,
@@ -2322,8 +2679,68 @@ impl SettingsUiState {
                 chrome,
             ),
         ]
-        .spacing(10)
-        .into()
+        .spacing(10);
+
+        if vault.backend() == VaultBackend::EncryptedFile && !vault.is_unlocked() {
+            vault_col = vault_col.push(hairline_h(chrome)).push(form_line(
+                "Unlock Vault",
+                Some("Enter master password to access or update stored credentials"),
+                row![
+                    text_input("Master password", &self.vault_unlock_draft)
+                        .secure(true)
+                        .on_input(Message::SettingsVaultUnlockInputChanged)
+                        .on_submit(Message::SettingsVaultUnlockSubmit)
+                        .size(FONT_BODY)
+                        .padding([6, 10])
+                        .style(styled_input_style(chrome))
+                        .width(Length::Fill),
+                    button(text("Unlock").size(FONT_META).font(ui_font_medium()))
+                        .padding([6, 12])
+                        .style(pill_button_style(chrome, PillTone::Primary))
+                        .on_press(Message::SettingsVaultUnlockSubmit),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                compact_form,
+                chrome,
+            ));
+        } else if vault.backend() == VaultBackend::EncryptedFile && vault.is_unlocked() {
+            vault_col = vault_col.push(hairline_h(chrome)).push(form_line(
+                "Rotate Master Password",
+                Some("Re-encrypt local Vault with a new Argon2id master password"),
+                column![
+                    row![
+                        text_input("Current master password", &self.vault_rotate_old)
+                            .secure(true)
+                            .on_input(Message::SettingsVaultRotateCurrentChanged)
+                            .size(FONT_BODY)
+                            .padding([6, 10])
+                            .style(styled_input_style(chrome))
+                            .width(Length::Fill),
+                        text_input("New master password", &self.vault_rotate_new)
+                            .secure(true)
+                            .on_input(Message::SettingsVaultRotateNewChanged)
+                            .on_submit(Message::SettingsVaultRotateSubmit)
+                            .size(FONT_BODY)
+                            .padding([6, 10])
+                            .style(styled_input_style(chrome))
+                            .width(Length::Fill),
+                    ]
+                    .spacing(6),
+                    button(text("Update Master Password").size(FONT_META).font(ui_font_medium()))
+                        .padding([6, 12])
+                        .style(pill_button_style(chrome, PillTone::Subtle))
+                        .on_press(Message::SettingsVaultRotateSubmit),
+                ]
+                .spacing(6)
+                .into(),
+                compact_form,
+                chrome,
+            ));
+        }
+
+        vault_col.into()
     }
 
     fn view_sync(
@@ -2491,10 +2908,10 @@ impl SettingsUiState {
                 chrome,
             ));
 
-        if self.draft.sync.encrypt_bundle {
+        if self.draft.sync.provider != SyncProviderKind::None {
             col = col.push(hairline_h(chrome)).push(form_line(
                 "Sync passphrase",
-                Some("Required for encrypted push & pull"),
+                Some("Required to push encrypted bundles or pull an encrypted bundle on a new device"),
                 text_input("Required for encrypted push & pull", &self.sync_passphrase_draft)
                     .secure(true)
                     .on_input(Message::SettingsSyncPassphraseChanged)
@@ -2513,7 +2930,8 @@ impl SettingsUiState {
             .sync
             .last_sync_at
             .as_deref()
-            .unwrap_or("Never synced");
+            .map(format_utc_epoch_timestamp)
+            .unwrap_or_else(|| "Never synced".to_string());
 
         col = col.push(hairline_h(chrome)).push(
             row![
@@ -2537,11 +2955,38 @@ impl SettingsUiState {
         );
 
         if let Some(status) = &self.sync_status_notice {
-            col = col.push(text(status.as_str()).size(FONT_BODY).color(chrome.success));
+            let color = if self.sync_status_is_error {
+                chrome.danger
+            } else {
+                chrome.success
+            };
+            col = col.push(text(status.as_str()).size(FONT_BODY).color(color));
         }
 
         col.into()
     }
+}
+
+fn format_utc_epoch_timestamp(raw: &str) -> String {
+    let Ok(secs) = raw.trim().parse::<u64>() else {
+        return raw.to_string();
+    };
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    // Civil date conversion from Unix days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
 }
 
 fn section_heading<'a>(

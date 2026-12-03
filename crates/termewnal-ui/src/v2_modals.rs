@@ -1,6 +1,8 @@
 //! UI modals & drawers for Quick Commands, Named Workspaces, Container/Serial/Telnet launcher,
 //! and Zmodem file send picker.
 
+use std::path::Path;
+
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length, Padding, Theme};
 use termewnal_core::{
@@ -29,6 +31,8 @@ pub struct QuickCommandsUiState {
     pub draft_broadcast: bool,
     pub draft_confirm: bool,
     pub confirm_pending_id: Option<String>,
+    pub confirm_broadcast_override: Option<bool>,
+    pub confirm_delete_id: Option<String>,
     pub error: Option<String>,
 }
 
@@ -37,6 +41,8 @@ impl QuickCommandsUiState {
         self.open = true;
         self.error = None;
         self.confirm_pending_id = None;
+        self.confirm_broadcast_override = None;
+        self.confirm_delete_id = None;
         if !self.editing_id.is_some() {
             self.draft_append_newline = true;
         }
@@ -45,6 +51,8 @@ impl QuickCommandsUiState {
     pub fn close(&mut self) {
         self.open = false;
         self.confirm_pending_id = None;
+        self.confirm_broadcast_override = None;
+        self.confirm_delete_id = None;
         self.error = None;
     }
 
@@ -312,7 +320,7 @@ impl QuickCommandsUiState {
                 button(text("×").size(FONT_BODY))
                     .padding([5, 9])
                     .style(pill_button_style(chrome, PillTone::Danger))
-                    .on_press(Message::QuickCommandDelete(cid_del)),
+                    .on_press(Message::QuickCommandRequestDelete(cid_del)),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -320,13 +328,36 @@ impl QuickCommandsUiState {
             .vertical_spacing(4);
 
             let row_content: Element<'a, Message, Theme, iced::Renderer> =
-                if self.confirm_pending_id.as_deref() == Some(cmd.id.as_str()) {
+                if self.confirm_delete_id.as_deref() == Some(cmd.id.as_str()) {
                     let cid_confirm = cmd.id.clone();
                     row![
-                        text(format!("Confirm running '{}'?", cmd.name))
-                            .size(FONT_BODY)
-                            .color(chrome.warning)
-                            .width(Length::Fill),
+                        container(
+                            text(format!("Delete '{}'?", cmd.name))
+                                .size(FONT_BODY)
+                                .color(chrome.danger),
+                        )
+                        .width(Length::Fill),
+                        button(text("Confirm Delete").size(FONT_META).font(ui_font_medium()))
+                            .padding([5, 10])
+                            .style(pill_button_style(chrome, PillTone::Danger))
+                            .on_press(Message::QuickCommandDelete(cid_confirm)),
+                        button(text("Cancel").size(FONT_META))
+                            .padding([5, 10])
+                            .style(pill_button_style(chrome, PillTone::Subtle))
+                            .on_press(Message::QuickCommandCancelDelete),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else if self.confirm_pending_id.as_deref() == Some(cmd.id.as_str()) {
+                    let cid_confirm = cmd.id.clone();
+                    row![
+                        container(
+                            text(format!("Confirm running '{}'?", cmd.name))
+                                .size(FONT_BODY)
+                                .color(chrome.warning),
+                        )
+                        .width(Length::Fill),
                         button(text("Confirm Run").size(FONT_META).font(ui_font_medium()))
                             .padding([5, 10])
                             .style(pill_button_style(chrome, PillTone::Danger))
@@ -338,8 +369,6 @@ impl QuickCommandsUiState {
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center)
-                    .wrap()
-                    .vertical_spacing(6)
                     .into()
                 } else if compact_qc {
                     column![cmd_info, actions_row]
@@ -416,17 +445,20 @@ pub struct WorkspacesUiState {
     pub open: bool,
     pub draft_name: String,
     pub draft_description: String,
+    pub confirm_delete_id: Option<String>,
     pub error: Option<String>,
 }
 
 impl WorkspacesUiState {
     pub fn open_fresh(&mut self) {
         self.open = true;
+        self.confirm_delete_id = None;
         self.error = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.confirm_delete_id = None;
         self.error = None;
     }
 
@@ -552,18 +584,36 @@ impl WorkspacesUiState {
                     text(meta).size(FONT_META).color(chrome.text_muted),
                 ]
                 .spacing(2);
-                let ws_actions = row![
-                    button(text("Open").size(FONT_META).font(ui_font_medium()))
-                        .padding([5, 11])
-                        .style(pill_button_style(chrome, PillTone::Primary))
-                        .on_press(Message::LaunchWorkspaceTemplate(id_open)),
-                    button(text("Delete").size(FONT_META))
-                        .padding([5, 9])
-                        .style(pill_button_style(chrome, PillTone::Danger))
-                        .on_press(Message::DeleteWorkspaceTemplate(id_del)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
+                let ws_actions: Element<'a, Message, Theme, iced::Renderer> =
+                    if self.confirm_delete_id.as_deref() == Some(tpl.id.as_str()) {
+                        row![
+                            button(text("Confirm Delete").size(FONT_META).font(ui_font_medium()))
+                                .padding([5, 10])
+                                .style(pill_button_style(chrome, PillTone::Danger))
+                                .on_press(Message::DeleteWorkspaceTemplate(id_del)),
+                            button(text("Cancel").size(FONT_META))
+                                .padding([5, 10])
+                                .style(pill_button_style(chrome, PillTone::Subtle))
+                                .on_press(Message::WorkspaceCancelDelete),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                    } else {
+                        row![
+                            button(text("Open").size(FONT_META).font(ui_font_medium()))
+                                .padding([5, 11])
+                                .style(pill_button_style(chrome, PillTone::Primary))
+                                .on_press(Message::LaunchWorkspaceTemplate(id_open)),
+                            button(text("Delete").size(FONT_META))
+                                .padding([5, 9])
+                                .style(pill_button_style(chrome, PillTone::Danger))
+                                .on_press(Message::WorkspaceRequestDelete(id_del)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                    };
                 let ws_row: Element<'a, Message, Theme, iced::Renderer> = if card_w < 460.0 {
                     column![ws_info, row![space::horizontal(), ws_actions]]
                         .spacing(8)
@@ -631,6 +681,7 @@ pub enum ProtocolLauncherTab {
 #[derive(Debug, Clone)]
 pub struct ProtocolLauncherState {
     pub open: bool,
+    pub loading: bool,
     pub tab: ProtocolLauncherTab,
     pub containers: Vec<ContainerInfo>,
     pub serial_ports: Vec<SerialPortInfo>,
@@ -646,6 +697,7 @@ impl Default for ProtocolLauncherState {
     fn default() -> Self {
         Self {
             open: false,
+            loading: false,
             tab: ProtocolLauncherTab::Containers,
             containers: Vec::new(),
             serial_ports: Vec::new(),
@@ -686,42 +738,55 @@ impl ProtocolLauncherState {
             chrome,
         );
 
-        let tabs_row = row![
-            container(
-                row![
-                    tab_pill("Docker / Podman", ProtocolLauncherTab::Containers, self.tab, chrome),
-                    tab_pill("Serial Port", ProtocolLauncherTab::Serial, self.tab, chrome),
-                    tab_pill("Telnet", ProtocolLauncherTab::Telnet, self.tab, chrome),
-                ]
-                .spacing(3)
-                .wrap()
-                .vertical_spacing(4),
-            )
-            .padding(3)
-            .style(move |_| segmented_track_style(chrome)),
-            space::horizontal(),
-            button(text("Refresh").size(FONT_META).font(ui_font_medium()))
-                .padding([6, 12])
-                .style(pill_button_style(chrome, PillTone::Subtle))
-                .on_press(Message::RefreshProtocolDiscovery),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(6);
+        let refresh_btn = button(
+            text(if self.loading { "Scanning..." } else { "Refresh" })
+                .size(FONT_META)
+                .font(ui_font_medium()),
+        )
+        .padding([6, 12])
+        .style(pill_button_style(chrome, PillTone::Subtle))
+        .on_press_maybe((!self.loading).then_some(Message::RefreshProtocolDiscovery));
+
+        let tabs_track = container(
+            row![
+                tab_pill("Docker / Podman", ProtocolLauncherTab::Containers, self.tab, chrome),
+                tab_pill("Serial Port", ProtocolLauncherTab::Serial, self.tab, chrome),
+                tab_pill("Telnet", ProtocolLauncherTab::Telnet, self.tab, chrome),
+            ]
+            .spacing(3)
+            .wrap()
+            .vertical_spacing(4),
+        )
+        .padding(3)
+        .style(move |_| segmented_track_style(chrome));
+
+        let tabs_row = row![container(tabs_track).width(Length::Fill), refresh_btn]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
         let body_section: Element<'a, Message, Theme, iced::Renderer> = match self.tab {
             ProtocolLauncherTab::Containers => {
                 let mut col = column![].spacing(4);
-                if self.containers.is_empty() {
+                if self.loading {
                     col = col.push(
                         container(
-                            text("No running Docker or Podman containers found. Click Refresh to re-scan.")
+                            text("Scanning runtimes...")
                                 .size(FONT_BODY)
                                 .color(chrome.text_muted),
                         )
                         .padding([8, 8]),
                     );
+                } else if self.containers.is_empty() {
+                    let msg = self.error.clone().unwrap_or_else(|| {
+                        "No running Docker or Podman containers found. Click Refresh to re-scan."
+                            .to_string()
+                    });
+                    let color = if self.error.is_some() {
+                        chrome.danger
+                    } else {
+                        chrome.text_muted
+                    };
+                    col = col.push(container(text(msg).size(FONT_BODY).color(color)).padding([8, 8]));
                 } else {
                     let total = self.containers.len();
                     for (idx, c) in self.containers.iter().enumerate() {
@@ -842,7 +907,13 @@ impl ProtocolLauncherState {
                         .color(chrome.text_secondary),
                 ]
                 .spacing(8);
-                if self.serial_ports.is_empty() {
+                if self.loading {
+                    col = col.push(
+                        text("Scanning serial ports...")
+                            .size(FONT_BODY)
+                            .color(chrome.text_muted),
+                    );
+                } else if self.serial_ports.is_empty() {
                     col = col.push(
                         text("No serial devices detected; enter a path manually above.")
                             .size(FONT_BODY)
@@ -854,13 +925,21 @@ impl ProtocolLauncherState {
                         col = col.push(
                             button(
                                 row![
-                                    text(p.display_name.as_str()).size(FONT_BODY).color(chrome.text_primary),
-                                    space::horizontal(),
-                                    text(p.path.as_str()).size(FONT_META).font(mono_font()).color(chrome.text_muted),
+                                    container(
+                                        text(p.display_name.as_str())
+                                            .size(FONT_BODY)
+                                            .color(chrome.text_primary)
+                                            .wrapping(text::Wrapping::None),
+                                    )
+                                    .width(Length::Fill)
+                                    .clip(true),
+                                    text(p.path.as_str())
+                                        .size(FONT_META)
+                                        .font(mono_font())
+                                        .color(chrome.text_muted),
                                 ]
-                                .align_y(Alignment::Center)
-                                .wrap()
-                                .vertical_spacing(4),
+                                .spacing(8)
+                                .align_y(Alignment::Center),
                             )
                             .padding([7, 10])
                             .width(Length::Fill)
@@ -895,21 +974,20 @@ impl ProtocolLauncherState {
                     .spacing(8),
                     hairline_h(chrome),
                     row![
-                        apple_checkbox(
+                        container(apple_checkbox(
                             self.telnet_auto_reconnect,
                             "Auto-reconnect on disconnect",
                             Message::ProtocolTelnetAutoReconnectToggled,
                             chrome,
-                        ),
-                        space::horizontal(),
+                        ))
+                        .width(Length::Fill),
                         button(text("Connect Telnet").size(FONT_BODY).font(ui_font_medium()))
                             .padding([7, 14])
                             .style(pill_button_style(chrome, PillTone::Primary))
                             .on_press(Message::LaunchQuickTelnet),
                     ]
-                    .align_y(Alignment::Center)
-                    .wrap()
-                    .vertical_spacing(6),
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(10),
             )
@@ -990,13 +1068,22 @@ impl ZmodemSendUiState {
         let mut content = column![
             header,
             hairline_h(chrome),
-            text_input("/path/to/archive.tar.gz", &self.file_path_draft)
-                .on_input(Message::ZmodemPathInputChanged)
-                .on_submit(Message::SubmitZmodemSend)
-                .font(mono_font())
-                .size(FONT_BODY)
-                .padding([7, 10])
-                .style(styled_input_style(chrome)),
+            row![
+                text_input("/path/to/archive.tar.gz", &self.file_path_draft)
+                    .on_input(Message::ZmodemPathInputChanged)
+                    .on_submit(Message::SubmitZmodemSend)
+                    .font(mono_font())
+                    .size(FONT_BODY)
+                    .padding([7, 10])
+                    .style(styled_input_style(chrome))
+                    .width(Length::Fill),
+                button(text("Browse...").size(FONT_META).font(ui_font_medium()))
+                    .padding([7, 11])
+                    .style(pill_button_style(chrome, PillTone::Subtle))
+                    .on_press(Message::ZmodemBrowseFiles),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             row![
                 space::horizontal(),
                 button(text("Cancel").size(FONT_BODY))
@@ -1019,4 +1106,68 @@ impl ZmodemSendUiState {
             .style(move |_| modal_card_style(chrome, true));
         Some(modal_overlay(card.into(), Some(Message::CloseZmodemSendModal), 24.0))
     }
+}
+
+/// Confirmation dialog shown when a remote Zmodem sender offers a file transfer (`ZFILE`).
+pub fn render_zmodem_receive_offer_modal<'a>(
+    session_id: SessionId,
+    file_name: &str,
+    total_bytes: Option<u64>,
+    download_dir: &Path,
+    palette: &ThemePalette,
+    window_width: f32,
+) -> Element<'a, Message, Theme, iced::Renderer> {
+    let chrome = ChromePalette::from_palette(palette);
+    let card_w = modal_width(480.0, window_width);
+    let size_text = match total_bytes {
+        Some(bytes) => format!("{bytes} B"),
+        None => "unknown size".to_string(),
+    };
+    let header = sheet_header(
+        "Incoming Zmodem Transfer",
+        format!("Remote peer wants to send `{file_name}` ({size_text})"),
+        Some("Esc"),
+        Message::DeclineZmodemReceive(session_id),
+        chrome,
+    );
+    let body = column![
+        header,
+        hairline_h(chrome),
+        container(
+            column![
+                text(format!("File: {file_name}"))
+                    .size(FONT_BODY)
+                    .font(mono_font())
+                    .color(chrome.text_primary),
+                text(format!("Size: {size_text}"))
+                    .size(FONT_META)
+                    .color(chrome.text_secondary),
+                text(format!("Save to: {}", download_dir.display()))
+                    .size(FONT_META)
+                    .font(mono_font())
+                    .color(chrome.text_muted),
+            ]
+            .spacing(4)
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(move |_| inset_well_style(chrome)),
+        row![
+            space::horizontal(),
+            button(text("Decline").size(FONT_BODY))
+                .padding([6, 13])
+                .style(pill_button_style(chrome, PillTone::Subtle))
+                .on_press(Message::DeclineZmodemReceive(session_id)),
+            button(text("Accept & Save").size(FONT_BODY).font(ui_font_medium()))
+                .padding([6, 14])
+                .style(pill_button_style(chrome, PillTone::Primary))
+                .on_press(Message::AcceptZmodemReceive(session_id)),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    let card = container(body.padding(18))
+        .width(Length::Fixed(card_w))
+        .style(move |_| modal_card_style(chrome, true));
+    modal_overlay(card.into(), Some(Message::DeclineZmodemReceive(session_id)), 24.0)
 }

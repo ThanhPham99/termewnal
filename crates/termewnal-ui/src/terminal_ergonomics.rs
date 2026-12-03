@@ -3,15 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
-use iced::widget::{Id, button, column, container, opaque, row, space, text, text_input};
+use iced::widget::{Id, button, column, container, opaque, row, scrollable, space, text, text_input, tooltip};
 use iced::{Alignment, Color, Element, Length, Padding, Theme};
 use termewnal_core::{CursorStyle, RgbColor, ThemePalette};
-use termewnal_pty::{CursorShape, GridSearchMatch, PtySession, TerminalBuffer, shell_escape_path};
+use termewnal_pty::{
+    CursorShape, GridSearchMatch, PtySession, SearchOptions, TerminalBuffer, shell_escape_path,
+};
 
 use crate::app::{Message, SessionId};
 use crate::ui_theme::{
-    ChromePalette, PillTone, hairline_h, inset_well_style, modal_card_style, modal_overlay,
-    modal_width, pill_button_style, status_dot, styled_input_style,
+    ChromePalette, PillTone, chrome_tooltip, hairline_h, inset_well_style, modal_card_style,
+    modal_overlay, modal_width, mono_font, pill_button_style, status_dot, styled_input_style,
+    tabby_scrollable_style,
 };
 
 /// Returns the widget `Id` for the `Ctrl+F` scrollback search input.
@@ -208,6 +211,9 @@ pub struct SearchBarState {
     pub open: bool,
     pub input_focused: bool,
     pub query: String,
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+    pub regex_error: Option<String>,
     pub matches: Vec<GridSearchMatch>,
     pub active_index: Option<usize>,
 }
@@ -229,6 +235,7 @@ impl SearchBarState {
     pub fn close(&mut self) {
         self.open = false;
         self.input_focused = false;
+        self.regex_error = None;
         self.matches.clear();
         self.active_index = None;
     }
@@ -252,6 +259,18 @@ impl SearchBarState {
         self.refresh_matches_buffer(buffer, true)
     }
 
+    /// Toggles case-sensitive matching (`Aa`) and refreshes search matches.
+    pub fn toggle_case_sensitive(&mut self, buffer: Option<&TerminalBuffer>) -> Option<GridSearchMatch> {
+        self.case_sensitive = !self.case_sensitive;
+        self.refresh_matches_buffer(buffer, true)
+    }
+
+    /// Toggles regular-expression matching (`.*`) and refreshes search matches.
+    pub fn toggle_regex(&mut self, buffer: Option<&TerminalBuffer>) -> Option<GridSearchMatch> {
+        self.use_regex = !self.use_regex;
+        self.refresh_matches_buffer(buffer, true)
+    }
+
     /// Re-evaluates search matches against `session` (e.g. when new PTY output arrives).
     pub fn refresh_matches(
         &mut self,
@@ -268,14 +287,32 @@ impl SearchBarState {
         reset_to_first: bool,
     ) -> Option<GridSearchMatch> {
         if !self.open || self.query.is_empty() {
+            self.regex_error = None;
             self.matches.clear();
             self.active_index = None;
             return None;
         }
 
-        self.matches = buffer
-            .map(|buf| buf.search_scrollback(&self.query))
-            .unwrap_or_default();
+        let opts = SearchOptions {
+            case_sensitive: self.case_sensitive,
+            use_regex: self.use_regex,
+        };
+        let search_res = match buffer {
+            Some(buf) => buf.search_scrollback_with_options(&self.query, opts),
+            None => Ok(Vec::new()),
+        };
+        match search_res {
+            Ok(matches) => {
+                self.regex_error = None;
+                self.matches = matches;
+            }
+            Err(err) => {
+                self.regex_error = Some(err);
+                self.matches.clear();
+                self.active_index = None;
+                return None;
+            }
+        }
 
         if self.matches.is_empty() {
             self.active_index = None;
@@ -327,10 +364,12 @@ impl SearchBarState {
             .and_then(|idx| self.matches.get(idx).copied())
     }
 
-    /// Formats a concise match counter label (e.g. `"1 / 4"` or `"No matches"`).
+    /// Formats a concise match counter label (e.g. `"1 / 4"`, `"Invalid regex"`, or `"No matches"`).
     pub fn status_label(&self) -> String {
         if self.query.is_empty() {
             String::new()
+        } else if self.regex_error.is_some() {
+            "Invalid regex".to_string()
         } else if let Some(idx) = self.active_index {
             format!("{} / {}", idx + 1, self.matches.len())
         } else {
@@ -353,55 +392,132 @@ pub fn search_bar_view_responsive<'a>(
     palette: &ThemePalette,
     available_width: f32,
 ) -> Element<'a, Message, Theme, iced::Renderer> {
+    search_bar_view_responsive_with_offset(state, palette, available_width, 0.0)
+}
+
+/// Renders the floating `Ctrl+F` search panel with an explicit `top_offset` so it clears the top header.
+pub fn search_bar_view_responsive_with_offset<'a>(
+    state: &SearchBarState,
+    palette: &ThemePalette,
+    available_width: f32,
+    top_offset: f32,
+) -> Element<'a, Message, Theme, iced::Renderer> {
     let chrome = ChromePalette::from_palette(palette);
-    let card_max_w = (available_width - 28.0).clamp(240.0, 420.0);
+    let card_max_w = (available_width - 28.0).clamp(260.0, 480.0);
 
     let input = text_input("Search", &state.query)
         .id(search_input_id())
         .on_input(Message::SearchQueryChanged)
-        .on_submit(Message::SearchNext)
+        .on_submit(Message::SearchSubmit)
         .size(13)
         .padding([6, 10])
         .style(styled_input_style(chrome))
         .width(Length::Fill);
 
+    let counter_color = if state.regex_error.is_some() {
+        chrome.danger
+    } else {
+        chrome.text_muted
+    };
     let counter = text(state.status_label())
         .size(11)
-        .color(chrome.text_muted);
+        .color(counter_color);
 
-    let bar_row = row![
-        input,
-        counter,
+    let case_btn = chrome_tooltip(
+        button(text("Aa").size(11))
+            .padding([5, 6])
+            .style(pill_button_style(
+                chrome,
+                if state.case_sensitive {
+                    PillTone::ActiveAccent
+                } else {
+                    PillTone::Ghost
+                },
+            ))
+            .on_press(Message::SearchToggleCaseSensitive),
+        "Match case",
+        tooltip::Position::Bottom,
+        chrome,
+    );
+
+    let regex_btn = chrome_tooltip(
+        button(text(".*").size(11).font(mono_font()))
+            .padding([5, 6])
+            .style(pill_button_style(
+                chrome,
+                if state.use_regex {
+                    PillTone::ActiveAccent
+                } else {
+                    PillTone::Ghost
+                },
+            ))
+            .on_press(Message::SearchToggleRegex),
+        "Use regular expression",
+        tooltip::Position::Bottom,
+        chrome,
+    );
+
+    let prev_btn = chrome_tooltip(
         button(text("▲").size(11))
             .padding([5, 7])
             .style(pill_button_style(chrome, PillTone::Ghost))
             .on_press(Message::SearchPrev),
+        "Previous match (Shift+Enter)",
+        tooltip::Position::Bottom,
+        chrome,
+    );
+
+    let next_btn = chrome_tooltip(
         button(text("▼").size(11))
             .padding([5, 7])
             .style(pill_button_style(chrome, PillTone::Ghost))
             .on_press(Message::SearchNext),
+        "Next match (Enter)",
+        tooltip::Position::Bottom,
+        chrome,
+    );
+
+    let close_btn = chrome_tooltip(
         button(text("×").size(14))
             .padding([3, 8])
             .style(pill_button_style(chrome, PillTone::Ghost))
             .on_press(Message::CloseSearch),
+        "Close (Esc)",
+        tooltip::Position::Bottom,
+        chrome,
+    );
+
+    let bar_row = row![
+        input,
+        case_btn,
+        regex_btn,
+        counter,
+        prev_btn,
+        next_btn,
+        close_btn,
     ]
     .spacing(4)
     .align_y(Alignment::Center);
 
-    let card = container(bar_row)
+    let mut card_col = column![bar_row].spacing(4);
+    let has_regex_error = state.regex_error.is_some();
+    if let Some(err) = &state.regex_error {
+        card_col = card_col.push(text(err.clone()).size(11).color(chrome.danger));
+    }
+
+    let card = container(card_col)
         .width(Length::Fixed(card_max_w))
         .padding(Padding::from([4, 8]))
         .style(move |_theme| iced::widget::container::Style {
             background: Some(iced::Background::Color(chrome.bg_more)),
             border: iced::Border {
-                color: chrome.border_subtle,
-                width: 1.0,
-                radius: iced::border::Radius {
-                    top_left: 0.0,
-                    top_right: 0.0,
-                    bottom_right: 5.0,
-                    bottom_left: 5.0,
+                color: if has_regex_error {
+                    chrome.danger
+                } else {
+                    chrome.border_subtle
                 },
+                width: 1.0,
+                radius: iced::border::Radius::from(if top_offset > 0.0 { 5.0 } else { 0.0 }),
             },
             text_color: Some(chrome.text_primary),
             ..Default::default()
@@ -410,7 +526,7 @@ pub fn search_bar_view_responsive<'a>(
     container(opaque(card))
         .width(Length::Fill)
         .padding(Padding {
-            top: 0.0,
+            top: top_offset,
             right: 16.0,
             bottom: 0.0,
             left: 12.0,
@@ -435,12 +551,13 @@ pub fn paste_confirm_modal_view_responsive<'a>(
     window_width: f32,
 ) -> Element<'a, Message, Theme, iced::Renderer> {
     let chrome = ChromePalette::from_palette(palette);
-    let card_w = modal_width(460.0, window_width);
+    let card_w = modal_width(480.0, window_width);
+    let char_count = pending.text.chars().count();
 
     let heading = row![
         status_dot(chrome.warning),
         text(format!(
-            "Paste {} lines into terminal?",
+            "Paste {} lines ({char_count} chars) into terminal?",
             pending.line_count
         ))
         .size(15)
@@ -453,8 +570,18 @@ pub fn paste_confirm_modal_view_responsive<'a>(
         .size(12)
         .color(chrome.text_muted);
 
-    let preview_box = container(text(pending.preview()).size(12).color(chrome.text_secondary))
+    let preview_scroll = scrollable(
+        text(pending.preview())
+            .size(12)
+            .font(mono_font())
+            .color(chrome.text_secondary),
+    )
+    .height(Length::Shrink)
+    .style(tabby_scrollable_style(chrome));
+
+    let preview_box = container(preview_scroll)
         .width(Length::Fill)
+        .max_height(200.0)
         .padding([8, 10])
         .style(move |_theme| inset_well_style(chrome));
 

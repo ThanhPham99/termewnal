@@ -4,7 +4,7 @@ use std::time::Duration;
 use termewnal_core::{HighlightRule, RgbColor};
 use termewnal_pty::{
     CursorShape, DetectedLinkKind, GridSearchMatch, PtyMouseButton, PtyMouseEventKind, PtySession,
-    PtySpawnConfig, Scroll, SelectionType, ShellSpec, Side, TerminalBuffer,
+    PtySpawnConfig, Scroll, SearchOptions, SelectionType, ShellSpec, Side, TerminalBuffer,
     compile_highlight_rules, compute_highlight_grid, detect_links_in_snapshot,
     detect_urls_in_snapshot, encode_mouse_event, link_at_cell, shell_escape_path,
     shell_escape_paths, url_at_cell,
@@ -555,3 +555,52 @@ fn extend_or_start_selection_and_word_separators_work_across_option_updates() {
     buffer.extend_or_start_selection(21, 0, Side::Right);
     assert_eq!(buffer.selection_text().as_deref(), Some("beta gamma-delta"));
 }
+
+#[test]
+fn search_scrollback_with_options_supports_case_regex_and_invalid_regex_error() {
+    let buffer = TerminalBuffer::new(40, 4, 50);
+    buffer.feed_bytes(b"Error_One\r\nerror_one\r\nitem_123\r\n");
+
+    let ci_matches = buffer
+        .search_scrollback_with_options(
+            "error_one",
+            SearchOptions {
+                case_sensitive: false,
+                use_regex: false,
+            },
+        )
+        .expect("case-insensitive search");
+    assert_eq!(ci_matches.len(), 2);
+
+    let cs_matches = buffer
+        .search_scrollback_with_options(
+            "error_one",
+            SearchOptions {
+                case_sensitive: true,
+                use_regex: false,
+            },
+        )
+        .expect("case-sensitive search");
+    assert_eq!(cs_matches.len(), 1);
+
+    let regex_matches = buffer
+        .search_scrollback_with_options(
+            "item_[0-9]+",
+            SearchOptions {
+                case_sensitive: true,
+                use_regex: true,
+            },
+        )
+        .expect("regex search");
+    assert_eq!(regex_matches.len(), 1);
+
+    let err = buffer.search_scrollback_with_options(
+        "[unclosed",
+        SearchOptions {
+            case_sensitive: false,
+            use_regex: true,
+        },
+    );
+    assert!(err.is_err());
+}
+

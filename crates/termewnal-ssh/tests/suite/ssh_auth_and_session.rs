@@ -21,9 +21,10 @@ use termewnal_pty::PtyEvent;
 #[cfg(unix)]
 use termewnal_ssh::AgentConnector;
 use termewnal_ssh::{
-    BoxFuture, HostKeyDecision, HostKeyPrompt, KeyboardInteractiveChallenge,
-    OsAgentConnector, ServerStatsCollector, SshConnectConfig, SshError, SshInteractionHandler,
-    SshSession, SshTransport, TransportStatus, fingerprint_sha256, record_known_host_path,
+    AuthPromptSubmission, BoxFuture, HostKeyDecision, HostKeyPrompt, KeyboardInteractiveChallenge,
+    OsAgentConnector, PassphrasePromptRequest, PasswordPromptRequest, RememberedCredentialKind,
+    ServerStatsCollector, SshConnectConfig, SshError, SshInteractionHandler, SshSession,
+    SshTransport, TransportStatus, fingerprint_sha256, record_known_host_path,
 };
 use tokio::net::TcpListener;
 #[cfg(unix)]
@@ -990,4 +991,257 @@ async fn exec_channel_collects_remote_server_stats_without_interfering_with_pty(
     assert!(rejected.to_string().contains("rejected"));
 
     transport.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn password_and_passphrase_retry_remember_in_vault_and_quick_connect_fallback() {
+    struct RetryScriptedInteraction {
+        password_attempts: Mutex<Vec<PasswordPromptRequest>>,
+        password_replies: Mutex<Vec<Option<AuthPromptSubmission>>>,
+        passphrase_attempts: Mutex<Vec<PassphrasePromptRequest>>,
+        passphrase_replies: Mutex<Vec<Option<AuthPromptSubmission>>>,
+        remembered: Mutex<Vec<(RememberedCredentialKind, String)>>,
+    }
+
+    impl SshInteractionHandler for RetryScriptedInteraction {
+        fn verify_unknown_host(&self, _prompt: HostKeyPrompt) -> BoxFuture<'_, HostKeyDecision> {
+            Box::pin(async { HostKeyDecision::AcceptAndSave })
+        }
+
+        fn prompt_key_passphrase(
+            &self,
+            _key_path: &Path,
+        ) -> BoxFuture<'_, Option<Zeroizing<String>>> {
+            Box::pin(async { None })
+        }
+
+        fn prompt_password(
+            &self,
+            _username: &str,
+            _host: &str,
+        ) -> BoxFuture<'_, Option<Zeroizing<String>>> {
+            Box::pin(async { None })
+        }
+
+        fn prompt_keyboard_interactive(
+            &self,
+            _challenge: KeyboardInteractiveChallenge,
+        ) -> BoxFuture<'_, Option<Vec<Zeroizing<String>>>> {
+            Box::pin(async { None })
+        }
+
+        fn supports_interactive_retry(&self) -> bool {
+            true
+        }
+
+        fn prompt_password_with_context(
+            &self,
+            request: PasswordPromptRequest,
+        ) -> BoxFuture<'_, Option<AuthPromptSubmission>> {
+            self.password_attempts.lock().unwrap().push(request);
+            let next = self.password_replies.lock().unwrap().remove(0);
+            Box::pin(async move { next })
+        }
+
+        fn prompt_key_passphrase_with_context(
+            &self,
+            request: PassphrasePromptRequest,
+        ) -> BoxFuture<'_, Option<AuthPromptSubmission>> {
+            self.passphrase_attempts.lock().unwrap().push(request);
+            let next = self.passphrase_replies.lock().unwrap().remove(0);
+            Box::pin(async move { next })
+        }
+
+        fn on_credential_remembered(
+            &self,
+            kind: RememberedCredentialKind,
+            secret: Zeroizing<String>,
+        ) -> BoxFuture<'_, ()> {
+            self.remembered
+                .lock()
+                .unwrap()
+                .push((kind, (*secret).clone()));
+            Box::pin(async {})
+        }
+    }
+
+    struct FailingAgentConnector;
+    impl termewnal_ssh::AgentConnector for FailingAgentConnector {
+        fn connect(
+            &self,
+        ) -> BoxFuture<'_, Result<termewnal_ssh::BoxedAgentClient, SshError>> {
+            Box::pin(async { Err(SshError::Agent("no agent available".to_string())) })
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let kh = temp.path().join("known_hosts");
+    let vault = make_vault(&temp);
+    let srv = spawn_test_server(ExpectedAuth::Password {
+        username: "bob".to_string(),
+        password: "new-password".to_string(),
+    })
+    .await;
+    record_known_host_path("127.0.0.1", srv.addr.port(), &srv.host_pubkey, &kh).unwrap();
+
+    // 1. Wrong Vault password -> prompt attempt 1 fails -> attempt 2 succeeds with remember=true -> updates Vault.
+    vault.set_secret("ssh/bob", "stale-password").unwrap();
+    let retry_remember = Arc::new(RetryScriptedInteraction {
+        password_attempts: Mutex::new(Vec::new()),
+        password_replies: Mutex::new(vec![
+            Some(AuthPromptSubmission {
+                secret: Zeroizing::new("typo-pass".to_string()),
+                remember_in_vault: true,
+            }),
+            Some(AuthPromptSubmission {
+                secret: Zeroizing::new("new-password".to_string()),
+                remember_in_vault: true,
+            }),
+        ]),
+        passphrase_attempts: Mutex::new(Vec::new()),
+        passphrase_replies: Mutex::new(Vec::new()),
+        remembered: Mutex::new(Vec::new()),
+    });
+    let session = SshSession::connect(
+        connect_cfg(
+            srv.addr,
+            "bob",
+            SshAuthMethod::Password {
+                vault_secret_ref: Some("ssh/bob".to_string()),
+            },
+            &kh,
+        ),
+        Some(&vault),
+        retry_remember.clone(),
+        Arc::new(OsAgentConnector::default()),
+    )
+    .await
+    .expect("password retry should succeed on second attempt");
+    session.disconnect();
+    let attempts = retry_remember.password_attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[0].failure_reason.is_some());
+    assert!(attempts[0].default_remember);
+    assert_eq!(attempts[1].attempt, 2);
+    assert_eq!(
+        vault.get_secret("ssh/bob").unwrap().as_ref().map(|z| z.as_str()),
+        Some("new-password")
+    );
+    assert_eq!(retry_remember.remembered.lock().unwrap().len(), 1);
+
+    // 2. Wrong Vault password -> retry succeeds with remember=false -> Vault keeps previous secret.
+    vault.set_secret("ssh/bob-no-save", "stale-password").unwrap();
+    let retry_no_save = Arc::new(RetryScriptedInteraction {
+        password_attempts: Mutex::new(Vec::new()),
+        password_replies: Mutex::new(vec![Some(AuthPromptSubmission {
+            secret: Zeroizing::new("new-password".to_string()),
+            remember_in_vault: false,
+        })]),
+        passphrase_attempts: Mutex::new(Vec::new()),
+        passphrase_replies: Mutex::new(Vec::new()),
+        remembered: Mutex::new(Vec::new()),
+    });
+    let session2 = SshSession::connect(
+        connect_cfg(
+            srv.addr,
+            "bob",
+            SshAuthMethod::Password {
+                vault_secret_ref: Some("ssh/bob-no-save".to_string()),
+            },
+            &kh,
+        ),
+        Some(&vault),
+        retry_no_save.clone(),
+        Arc::new(OsAgentConnector::default()),
+    )
+    .await
+    .expect("password retry without remember should still connect");
+    session2.disconnect();
+    assert_eq!(
+        vault
+            .get_secret("ssh/bob-no-save")
+            .unwrap()
+            .as_ref()
+            .map(|z| z.as_str()),
+        Some("stale-password")
+    );
+    assert!(retry_no_save.remembered.lock().unwrap().is_empty());
+
+    // 3. Encrypted key with wrong Vault passphrase -> retry succeeds -> updates Vault passphrase.
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let pubkey = key.public_key().clone();
+    let enc_key_pem = key
+        .encrypt(&mut rand::rng(), "good-key-pass")
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+    let key_path = temp.path().join("id_retry_ed25519");
+    std::fs::write(&key_path, enc_key_pem.as_bytes()).unwrap();
+    vault.set_secret("ssh/key-pass", "bad-key-pass").unwrap();
+    let key_srv = spawn_test_server(ExpectedAuth::PublicKey {
+        username: "bob".to_string(),
+        allowed_key: pubkey,
+    })
+    .await;
+    record_known_host_path("127.0.0.1", key_srv.addr.port(), &key_srv.host_pubkey, &kh).unwrap();
+    let key_retry = Arc::new(RetryScriptedInteraction {
+        password_attempts: Mutex::new(Vec::new()),
+        password_replies: Mutex::new(Vec::new()),
+        passphrase_attempts: Mutex::new(Vec::new()),
+        passphrase_replies: Mutex::new(vec![Some(AuthPromptSubmission {
+            secret: Zeroizing::new("good-key-pass".to_string()),
+            remember_in_vault: true,
+        })]),
+        remembered: Mutex::new(Vec::new()),
+    });
+    let key_session = SshSession::connect(
+        connect_cfg(
+            key_srv.addr,
+            "bob",
+            SshAuthMethod::PublicKey {
+                key_path: Some(key_path),
+                vault_secret_ref: Some("ssh/key-pass".to_string()),
+            },
+            &kh,
+        ),
+        Some(&vault),
+        key_retry.clone(),
+        Arc::new(OsAgentConnector::default()),
+    )
+    .await
+    .expect("passphrase retry should unlock key and connect");
+    key_session.disconnect();
+    assert_eq!(key_retry.passphrase_attempts.lock().unwrap().len(), 1);
+    assert_eq!(
+        vault
+            .get_secret("ssh/key-pass")
+            .unwrap()
+            .as_ref()
+            .map(|z| z.as_str()),
+        Some("good-key-pass")
+    );
+
+    // 4. Quick Connect auth fallback: Agent fails -> falls back to interactive password prompt.
+    let mut quick_cfg = connect_cfg(srv.addr, "bob", SshAuthMethod::Agent, &kh);
+    quick_cfg.auth_fallback_to_interactive = true;
+    let fallback_handler = Arc::new(RetryScriptedInteraction {
+        password_attempts: Mutex::new(Vec::new()),
+        password_replies: Mutex::new(vec![Some(AuthPromptSubmission {
+            secret: Zeroizing::new("new-password".to_string()),
+            remember_in_vault: false,
+        })]),
+        passphrase_attempts: Mutex::new(Vec::new()),
+        passphrase_replies: Mutex::new(Vec::new()),
+        remembered: Mutex::new(Vec::new()),
+    });
+    let fallback_session = SshSession::connect(
+        quick_cfg,
+        Some(&vault),
+        fallback_handler.clone(),
+        Arc::new(FailingAgentConnector),
+    )
+    .await
+    .expect("auth_fallback_to_interactive should fall back from failed Agent to Password");
+    fallback_session.disconnect();
+    assert_eq!(fallback_handler.password_attempts.lock().unwrap().len(), 1);
 }

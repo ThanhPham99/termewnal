@@ -321,6 +321,7 @@ impl RemoteEditorState {
         self.replace_feedback = None;
         self.saved_status_note = None;
         self.scroll_x.set(0.0);
+        self.max_visual_line_w.set(0.0);
 
         *self.editor.borrow_mut() = GraphicsEditor::with_text(&normalized);
         self.rebuild_text_cache();
@@ -386,7 +387,12 @@ impl RemoteEditorState {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.text_for_save().len()
+        match self.line_ending {
+            EditorLineEnding::Lf => self.cached_text.len(),
+            EditorLineEnding::CrLf => {
+                self.cached_text.len() + self.line_starts.len().saturating_sub(1)
+            }
+        }
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -1159,6 +1165,7 @@ impl RemoteEditorState {
         self.cached_text = out;
         self.line_starts = starts;
         self.longest_line_chars = longest;
+        self.max_visual_line_w.set(0.0);
     }
 
     fn line_str(&self, line_idx: usize) -> &str {
@@ -1441,7 +1448,7 @@ impl<Message: 'static> Widget<Message, Theme, iced::Renderer> for RemoteEditor<'
             .layout_runs()
             .map(|r| r.line_w)
             .fold(0.0f32, f32::max);
-        if max_run_w > self.state.max_visual_line_w.get() {
+        if !self.state.word_wrap {
             self.state.max_visual_line_w.set(max_run_w);
         }
 
@@ -1490,7 +1497,8 @@ impl<Message: 'static> Widget<Message, Theme, iced::Renderer> for RemoteEditor<'
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
-                if let Some(focus) = &mut state.focus
+                if self.editable
+                    && let Some(focus) = &mut state.focus
                     && focus.is_window_focused
                 {
                     focus.now = *now;
@@ -1847,8 +1855,9 @@ impl<Message: 'static> Widget<Message, Theme, iced::Renderer> for RemoteEditor<'
             );
         }
 
-        // Draw caret on top when focused
-        if let Some(focus) = state.focus.as_ref()
+        // Draw caret on top when focused and editable
+        if self.editable
+            && let Some(focus) = state.focus.as_ref()
             && let Selection::Caret(position) = editor.selection()
             && focus.is_cursor_visible()
         {
@@ -2579,5 +2588,24 @@ mod tests {
         });
         ed.open_find(false, false);
         assert_eq!(ed.find_query, "world");
+    }
+
+    #[test]
+    fn byte_len_matches_text_for_save_across_line_endings_and_utf8() {
+        let mut ed = RemoteEditorState::new(false, false, EditorIndentMode::Spaces4);
+        assert_eq!(ed.byte_len(), 0);
+        assert_eq!(ed.byte_len(), ed.text_for_save().len());
+
+        ed.load_remote_text("alpha\nbeta café\n\n");
+        assert_eq!(ed.line_ending, EditorLineEnding::Lf);
+        assert_eq!(ed.byte_len(), ed.text_for_save().len());
+
+        ed.load_remote_text("one\r\ntwo\r\nthree");
+        assert_eq!(ed.line_ending, EditorLineEnding::CrLf);
+        assert_eq!(ed.byte_len(), ed.text_for_save().len());
+
+        ed.toggle_line_ending();
+        assert_eq!(ed.line_ending, EditorLineEnding::Lf);
+        assert_eq!(ed.byte_len(), ed.text_for_save().len());
     }
 }

@@ -564,6 +564,66 @@ impl EncryptedVault {
         let mut guard = self.inner.lock().expect("encrypted vault mutex poisoned");
         lock_and_zeroize_locked(&mut guard);
     }
+
+    /// Verifies `current_password`, re-encrypts all secrets under `new_password` with a fresh
+    /// Argon2id salt, persists atomically, and updates the active unlocked session key.
+    pub fn change_master_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), VaultError> {
+        if current_password.is_empty() || new_password.is_empty() {
+            return Err(VaultError::EmptyMasterPassword);
+        }
+        let raw = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotInitialized);
+            }
+            Err(source) => {
+                return Err(VaultError::Io {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
+        let parsed = parse_vault_envelope(&raw)?;
+        let cur_key = derive_vault_key(current_password, &parsed.salt, parsed.kdf_params)?;
+        let cur_cipher = Aes256Gcm::new_from_slice(&cur_key.0)
+            .map_err(|err| VaultError::Crypto(err.to_string()))?;
+        let nonce = Nonce::from(parsed.nonce);
+        let plaintext = Zeroizing::new(
+            cur_cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: parsed.ciphertext,
+                        aad: parsed.header_aad,
+                    },
+                )
+                .map_err(|_| VaultError::InvalidMasterPassword)?,
+        );
+        let entries = decode_payload(&plaintext)?;
+
+        let new_kdf = VaultKdfParams::default();
+        let mut new_salt = [0_u8; SALT_LEN];
+        rand::rng().fill(&mut new_salt);
+        let new_key = derive_vault_key(new_password, &new_salt, new_kdf)?;
+        persist_encrypted_vault(&self.path, &new_key, new_kdf, &new_salt, &entries)?;
+
+        let mut guard = self.inner.lock().expect("encrypted vault mutex poisoned");
+        if let Some(mut old) = guard.unlocked.take() {
+            old.zeroize_and_clear();
+        }
+        guard.unlocked = Some(UnlockedVaultState {
+            key: new_key,
+            kdf_params: new_kdf,
+            salt: new_salt,
+            entries,
+            last_activity: self.clock.now(),
+        });
+        Ok(())
+    }
 }
 
 impl Drop for EncryptedVault {
@@ -760,6 +820,16 @@ impl VaultSession {
     /// Evaluates idle/sleep timeout and auto-locks if expired. Returns `true` if newly locked.
     pub fn tick_idle(&self) -> bool {
         self.encrypted.tick_idle()
+    }
+
+    /// Verifies `current_password` and rotates the encrypted `Vault` master password to `new_password`.
+    pub fn change_master_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), VaultError> {
+        self.encrypted
+            .change_master_password(current_password, new_password)
     }
 }
 

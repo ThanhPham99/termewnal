@@ -1,21 +1,25 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use iced::keyboard::{Key, Modifiers};
 use iced::{Size, Theme, window};
 use tempfile::TempDir;
 use termewnal_core::{
-    AppConfig, BuiltinTheme, ConfigPaths, CursorStyle, Profile, ProfileTarget, SecretStore,
-    SshAuthMethod, SshProxyConfig, SshProxyKind, TransferConflictPolicy, TunnelDirection,
-    TunnelRule, VaultBackend, VaultConfig, load_config, load_profiles, save_config, save_profiles,
+    AppConfig, BuiltinTheme, CURRENT_SCHEMA_VERSION, ConfigFileKind, ConfigPaths, CursorStyle,
+    Profile, ProfileTarget, ProfilesConfig, SecretStore, SshAuthMethod, SshProxyConfig,
+    SshProxyKind, TransferConflictPolicy, TunnelDirection, TunnelRule, VaultBackend, VaultConfig,
+    load_config, load_profiles, save_config, save_profiles,
     vault::{EncryptedVault, InMemorySecretStore, VaultSession},
 };
 use termewnal_ssh::{ServerStatsSnapshot, TransportStatus};
 use termewnal_ui::command_palette::{PaletteAction, QuickConnectTarget};
-use termewnal_ui::server_stats_bar::{format_net_speed, format_stat_percent};
+use termewnal_ui::server_stats_bar::{
+    format_kb_pair, format_net_speed, format_stat_percent, render_server_stats_bar,
+};
 use termewnal_ui::status_bar::StatusBarAction;
 use termewnal_ui::{
-    AppState, Message, ProfileAuthChoice, ProfileKindChoice, SettingsTab, SshConnectionMode,
-    shortcut_for_key_event,
+    AppState, DaemonLifecycle, Message, ProfileAuthChoice, ProfileKindChoice, RecordingSystemTray,
+    SettingsTab, SplitAxis, SshConnectionMode, SystemTrayAdapter, shortcut_for_key_event,
 };
 
 #[test]
@@ -1064,3 +1068,570 @@ fn unified_40px_top_header_and_borderless_hit_precedence() {
             < f32::EPSILON
     );
 }
+
+#[test]
+fn null_system_tray_exits_on_last_window_close_while_active_tray_minimizes() {
+    let temp_null = TempDir::new().expect("create temp XDG root");
+    let paths_null = ConfigPaths::from_root(temp_null.path());
+    let mut cfg = AppConfig::default();
+    cfg.tray.enabled = true;
+    cfg.tray.minimize_to_tray = true;
+    save_config(&paths_null, &cfg).expect("save tray config");
+
+    let mut state_null = super::common::boot_test_app(paths_null).expect("boot AppState");
+    let w_null = window::Id::unique();
+    let _ = state_null.update(Message::WindowOpened(w_null));
+    let _ = state_null.update(Message::CloseRequested(w_null));
+    assert!(!state_null.is_minimized_to_tray());
+    let _ = state_null.update(Message::WindowClosed(w_null));
+    assert_eq!(state_null.lifecycle(), DaemonLifecycle::Exiting);
+
+    let temp_tray = TempDir::new().expect("create temp XDG root");
+    let paths_tray = ConfigPaths::from_root(temp_tray.path());
+    save_config(&paths_tray, &cfg).expect("save tray config");
+    let tray = RecordingSystemTray::new();
+    let mut state_tray = super::common::boot_test_app(paths_tray)
+        .expect("boot AppState")
+        .with_tray_adapter(Arc::clone(&tray) as Arc<dyn SystemTrayAdapter>);
+    let w_tray = window::Id::unique();
+    let _ = state_tray.update(Message::WindowOpened(w_tray));
+    let _ = state_tray.update(Message::CloseRequested(w_tray));
+    assert!(state_tray.is_minimized_to_tray());
+    assert_eq!(state_tray.lifecycle(), DaemonLifecycle::BackgroundRunning);
+}
+
+#[test]
+fn dismiss_last_error_clears_error_banner_and_status_pill() {
+    let temp = TempDir::new().expect("create temp XDG root");
+    let paths = ConfigPaths::from_root(temp.path());
+    let mut state = super::common::boot_test_app(paths)
+        .expect("boot AppState")
+        .with_url_opener(Arc::new(|_| Err("boom error".to_string())));
+    let w1 = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(w1));
+
+    let _ = state.update(Message::OpenUrl("https://example.invalid".to_string()));
+    assert_eq!(state.last_error(), Some("boom error"));
+    drop(state.view(w1));
+
+    let _ = state.update(Message::DismissLastError);
+    assert_eq!(state.last_error(), None);
+}
+
+#[test]
+fn profile_delete_confirmation_and_orphaned_vault_secret_cleanup() {
+    let temp = TempDir::new().expect("create temp XDG root");
+    let paths = ConfigPaths::from_root(temp.path());
+    let mut cfg = AppConfig::default();
+    cfg.vault = VaultConfig {
+        backend: VaultBackend::EncryptedFile,
+        auto_lock_minutes: 30,
+    };
+    save_config(&paths, &cfg).expect("save config");
+
+    let store = Arc::new(InMemorySecretStore::new());
+    let enc_vault = EncryptedVault::open(paths.vault_file());
+    enc_vault.initialize("master-123").expect("init vault");
+    let vault = Arc::new(VaultSession::new(
+        cfg.vault.clone(),
+        store,
+        enc_vault,
+    ));
+
+    let mut state = AppState::boot_with_paths_and_vault(paths.clone(), Arc::clone(&vault))
+        .expect("boot AppState");
+    let _ = state.update(Message::OpenNewProfileModal);
+    let _ = state.update(Message::ProfileFormNameChanged("Host A".to_string()));
+    let _ = state.update(Message::ProfileFormHostChanged("host-a.internal".to_string()));
+    let _ = state.update(Message::ProfileFormUsernameChanged("alice".to_string()));
+    let _ = state.update(Message::ProfileFormAuthChanged(ProfileAuthChoice::Password));
+    let _ = state.update(Message::ProfileFormSecretChanged("secret-a".to_string()));
+    let _ = state.update(Message::ProfileSave);
+
+    let saved = load_profiles(&paths).expect("load saved profiles");
+    assert_eq!(saved.profiles.len(), 1);
+    let profile_a = saved.profiles[0].clone();
+    let id_a = profile_a.id.clone();
+    let secret_ref_a = match &profile_a.target {
+        ProfileTarget::Ssh {
+            auth: SshAuthMethod::Password { vault_secret_ref },
+            ..
+        } => vault_secret_ref.clone().expect("saved secret ref"),
+        other => panic!("unexpected target: {other:?}"),
+    };
+    assert_eq!(
+        vault
+            .get_secret(&secret_ref_a)
+            .unwrap()
+            .as_ref()
+            .map(|s| s.as_str()),
+        Some("secret-a")
+    );
+
+    let mut profile_b: Profile = profile_a.clone();
+    profile_b.id = "shared-host-b".to_string();
+    profile_b.name = "Host B".to_string();
+    save_profiles(
+        &paths,
+        &ProfilesConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            profiles: vec![profile_a, profile_b],
+            ..ProfilesConfig::default()
+        },
+    )
+    .expect("save shared profiles");
+
+    let mut state2 =
+        AppState::boot_with_paths_and_vault(paths, Arc::clone(&vault)).expect("reboot AppState");
+    let _ = state2.update(Message::OpenEditProfileModal(id_a.clone()));
+    let _ = state2.update(Message::ProfileRequestDelete(id_a.clone()));
+    assert_eq!(
+        state2.profile_editor().pending_delete_id.as_deref(),
+        Some(id_a.as_str())
+    );
+    let _ = state2.update(Message::ProfileCancelDelete);
+    assert_eq!(state2.profile_editor().pending_delete_id, None);
+
+    // Deleting A keeps the secret while B still references it.
+    let _ = state2.update(Message::ProfileDelete(id_a));
+    assert!(vault.get_secret(&secret_ref_a).unwrap().is_some());
+
+    // Deleting B orphans the secret, so Vault deletes it automatically.
+    let _ = state2.update(Message::ProfileDelete("shared-host-b".to_string()));
+    assert!(vault.get_secret(&secret_ref_a).unwrap().is_none());
+}
+
+#[test]
+fn settings_close_zeroizes_drafts_and_vault_tab_unlocks_and_rotates() {
+    let temp = TempDir::new().expect("create temp XDG root");
+    let paths = ConfigPaths::from_root(temp.path());
+    let mut cfg = AppConfig::default();
+    cfg.vault = VaultConfig {
+        backend: VaultBackend::EncryptedFile,
+        auto_lock_minutes: 30,
+    };
+    save_config(&paths, &cfg).expect("save config");
+
+    let enc_vault = EncryptedVault::open(paths.vault_file());
+    enc_vault.initialize("initial-master").expect("init vault");
+    enc_vault.set_secret("k1", "v1").expect("set secret");
+    enc_vault.lock();
+
+    let vault = Arc::new(VaultSession::new(
+        cfg.vault.clone(),
+        Arc::new(InMemorySecretStore::new()),
+        enc_vault,
+    ));
+    assert!(!vault.is_unlocked());
+
+    let mut state =
+        AppState::boot_with_paths_and_vault(paths, Arc::clone(&vault)).expect("boot AppState");
+
+    let _ = state.update(Message::OpenSettingsModal);
+    let _ = state.update(Message::SettingsSelectTab(SettingsTab::Sync));
+    let _ = state.update(Message::SettingsSyncTokenChanged("tok".to_string()));
+    let _ = state.update(Message::SettingsSyncPassphraseChanged("pass".to_string()));
+    assert_eq!(state.settings_ui().sync_token_draft(), "tok");
+    assert_eq!(state.settings_ui().sync_passphrase_draft(), "pass");
+
+    let _ = state.update(Message::CloseSettingsModal);
+    assert!(state.settings_ui().sync_token_draft().is_empty());
+    assert!(state.settings_ui().sync_passphrase_draft().is_empty());
+
+    let _ = state.update(Message::OpenSettingsModal);
+    let _ = state.update(Message::SettingsSelectTab(SettingsTab::Vault));
+    let _ = state.update(Message::SettingsVaultUnlockInputChanged("wrong".to_string()));
+    let _ = state.update(Message::SettingsVaultUnlockSubmit);
+    assert!(!vault.is_unlocked());
+    assert!(state.settings_ui().error().is_some());
+
+    let _ = state.update(Message::SettingsVaultUnlockInputChanged(
+        "initial-master".to_string(),
+    ));
+    let _ = state.update(Message::SettingsVaultUnlockSubmit);
+    assert!(vault.is_unlocked());
+    assert!(state.settings_ui().vault_unlock_draft().is_empty());
+
+    let _ = state.update(Message::SettingsVaultRotateCurrentChanged(
+        "initial-master".to_string(),
+    ));
+    let _ = state.update(Message::SettingsVaultRotateNewChanged(
+        "rotated-master".to_string(),
+    ));
+    let _ = state.update(Message::SettingsVaultRotateSubmit);
+    assert!(state.settings_ui().vault_rotate_old().is_empty());
+    assert!(state.settings_ui().vault_rotate_new().is_empty());
+
+    vault.lock();
+    assert!(vault.unlock("rotated-master").is_ok());
+    assert_eq!(
+        vault
+            .get_secret("k1")
+            .unwrap()
+            .as_ref()
+            .map(|s| s.as_str()),
+        Some("v1")
+    );
+}
+
+#[test]
+fn broadcast_paste_mirrors_to_all_panes_and_modal_flag_tracks_open_modals() {
+    let temp = TempDir::new().expect("create temp XDG root");
+    let mut state =
+        super::common::boot_test_app(ConfigPaths::from_root(temp.path())).expect("boot AppState");
+    let w1 = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(w1));
+
+    let s1 = state.active_session_id().expect("pane 1 session");
+    let _ = state.update(Message::SplitFocusedPane(SplitAxis::Vertical));
+    let s2 = state.active_session_id().expect("pane 2 session");
+    assert_ne!(s1, s2);
+
+    let _ = state.update(Message::ToggleBroadcastInput);
+    let _ = state.update(Message::PasteText {
+        session_id: s1,
+        text: "BCAST_PASTE_OK".to_string(),
+    });
+
+    let pty1 = state.session(s1).unwrap().pty().clone();
+    let pty2 = state.session(s2).unwrap().pty().clone();
+    assert!(
+        pty1.wait_for_output(Duration::from_secs(5), |s| {
+            s.visible_text().contains("BCAST_PASTE_OK")
+        }),
+        "pane 1 missing pasted text:\n{}",
+        pty1.snapshot().visible_text()
+    );
+    assert!(
+        pty2.wait_for_output(Duration::from_secs(5), |s| {
+            s.visible_text().contains("BCAST_PASTE_OK")
+        }),
+        "pane 2 missing pasted text:\n{}",
+        pty2.snapshot().visible_text()
+    );
+
+    assert!(!state.has_modal_open_in_window(w1));
+    let _ = state.update(Message::OpenSettingsModal);
+    assert!(state.has_modal_open_in_window(w1));
+    drop(state.view(w1));
+    let _ = state.update(Message::CloseSettingsModal);
+    assert!(!state.has_modal_open_in_window(w1));
+}
+
+#[test]
+fn milestone_5_stats_pair_reset_font_size_rec_badge_and_unsaved_settings_reload_guard() {
+    assert_eq!(
+        format_kb_pair(Some(6_700_000), Some(16_000_000)),
+        Some("6.4G/15G".to_string())
+    );
+    assert_eq!(format_kb_pair(None, Some(1024)), None);
+
+    let stats = ServerStatsSnapshot {
+        cpu_percent: Some(25.0),
+        ram_percent: Some(42.0),
+        ram_used_kb: Some(4_194_304),
+        ram_total_kb: Some(16_777_216),
+        disk_percent: Some(50.0),
+        disk_used_kb: Some(52_428_800),
+        disk_total_kb: Some(104_857_600),
+        net_rx_bytes_per_sec: Some(1024),
+        net_tx_bytes_per_sec: Some(2048),
+    };
+    let palette = termewnal_core::ThemePalette::for_name("dark");
+    drop(render_server_stats_bar(
+        Some(&stats),
+        &TransportStatus::Connected { latency_ms: Some(12) },
+        &palette,
+    ));
+
+    let temp = TempDir::new().expect("create temp XDG root");
+    let paths = ConfigPaths::from_root(temp.path());
+    let mut cfg = AppConfig::default();
+    cfg.terminal.font_size = 18.0;
+    save_config(&paths, &cfg).expect("save config with 18pt font");
+
+    let mut state = super::common::boot_test_app(paths.clone()).expect("boot AppState");
+    let w1 = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(w1));
+
+    // AdjustFontSize then ResetFontSize restores persisted 18.0 (not hardcoded 14.0).
+    let _ = state.update(Message::AdjustFontSize(2.0));
+    assert!((state.config().terminal.font_size - 20.0).abs() < f32::EPSILON);
+    let _ = state.update(Message::ResetFontSize);
+    assert!((state.config().terminal.font_size - 18.0).abs() < f32::EPSILON);
+
+    // StatusBarSnapshot::is_logging tracks active logging and renders REC pill cleanly.
+    let sid = state.active_session_id().expect("active session");
+    assert!(!state.status_bar_snapshot().is_logging);
+    let _ = state.toggle_session_logging(sid).expect("start logging");
+    assert!(state.status_bar_snapshot().is_logging);
+    drop(state.view(w1));
+    let _ = state.toggle_session_logging(sid).expect("stop logging");
+    assert!(!state.status_bar_snapshot().is_logging);
+
+    // External config hot-reload preserves unsaved Settings modal edits.
+    let _ = state.update(Message::OpenSettingsModal);
+    let _ = state.update(Message::SettingsFontSizeChanged("22".to_string()));
+    let mut external = load_config(&paths).unwrap();
+    external.terminal.scrollback_lines = 12345;
+    save_config(&paths, &external).unwrap();
+    let _ = state.update(Message::ConfigFilesChanged(vec![ConfigFileKind::AppConfig]));
+    assert!(state.settings_ui().is_open());
+    assert!(state.settings_ui().error().is_some());
+    drop(state.view(w1));
+}
+
+#[test]
+fn wave1_chrome_contrast_button_states_and_layout_rendering() {
+    use iced::widget::button;
+    use iced::{Background, Theme};
+    use termewnal_core::{TabBarPosition, ThemePalette};
+    use termewnal_ui::ui_theme::{
+        ChromePalette, PillTone, contrast_ratio, list_row_button_style, pill_button_style,
+        tab_bar_button_style,
+    };
+
+    // 1. Every built-in theme must ensure ChromePalette::danger_fg has >= 4.5 contrast over chrome.danger.
+    for theme in BuiltinTheme::ALL {
+        let palette = ThemePalette::for_name(theme.name());
+        let chrome = ChromePalette::from_palette(&palette);
+        let ratio = contrast_ratio(chrome.danger_fg, chrome.danger);
+        assert!(
+            ratio >= 4.5,
+            "Theme {:?} danger_fg contrast {ratio:.2} < 4.5",
+            theme
+        );
+    }
+
+    let dark_chrome = ChromePalette::from_palette(&ThemePalette::for_name(BuiltinTheme::Dark.name()));
+
+    // 2. tab_bar_button_style(false, true) must preserve danger tint rather than falling back to muted gray.
+    let muted_style = tab_bar_button_style(dark_chrome, false, false)(
+        &Theme::Dark,
+        button::Status::Active,
+    );
+    let danger_style = tab_bar_button_style(dark_chrome, false, true)(
+        &Theme::Dark,
+        button::Status::Active,
+    );
+    assert_eq!(danger_style.text_color, dark_chrome.danger);
+    assert_ne!(danger_style.text_color, muted_style.text_color);
+
+    // 3. pill_button_style(PillTone::Primary) in Disabled state dims background vs Active.
+    let active_primary = pill_button_style(dark_chrome, PillTone::Primary)(
+        &Theme::Dark,
+        button::Status::Active,
+    );
+    let disabled_primary = pill_button_style(dark_chrome, PillTone::Primary)(
+        &Theme::Dark,
+        button::Status::Disabled,
+    );
+    assert_ne!(active_primary.background, disabled_primary.background);
+    assert!(matches!(disabled_primary.background, Some(Background::Color(_))));
+
+    // 4. list_row_button_style selected state differs cleanly from hover-only state.
+    let row_hovered = list_row_button_style(dark_chrome, false)(
+        &Theme::Dark,
+        button::Status::Hovered,
+    );
+    let row_selected = list_row_button_style(dark_chrome, true)(
+        &Theme::Dark,
+        button::Status::Active,
+    );
+    assert_ne!(row_selected.background, row_hovered.background);
+    assert!(row_selected.border.width > 0.0);
+
+    // 5. Render AppState across all TabBarPositions, Broadcast, and Welcome view at 640x480, 1000x700, 1440x900.
+    let temp = TempDir::new().expect("create temp XDG root");
+    let paths = ConfigPaths::from_root(temp.path());
+    let mut state = super::common::boot_test_app(paths).expect("boot AppState");
+    let w1 = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(w1));
+    let _ = state.update(Message::ToggleBroadcastInput);
+
+    for pos in [
+        TabBarPosition::Top,
+        TabBarPosition::Bottom,
+        TabBarPosition::Left,
+        TabBarPosition::Right,
+    ] {
+        let _ = state.update(Message::OpenSettingsModal);
+        let _ = state.update(Message::SettingsTabBarPositionSelected(pos));
+        let _ = state.update(Message::SettingsSave);
+        for (w, h) in [(640.0, 480.0), (1000.0, 700.0), (1440.0, 900.0)] {
+            let _ = state.update(Message::WindowResized(w1, Size::new(w, h)));
+            drop(state.view(w1));
+        }
+    }
+
+    // Close active tab to test Welcome view across all 3 sizes as well.
+    if let Some(tid) = state.active_tab_id() {
+        let _ = state.update(Message::CloseTab(tid));
+    }
+    for (w, h) in [(640.0, 480.0), (1000.0, 700.0), (1440.0, 900.0)] {
+        let _ = state.update(Message::WindowResized(w1, Size::new(w, h)));
+        drop(state.view(w1));
+    }
+}
+
+#[test]
+fn wave2_terminal_search_palette_menus_guard_sidebar_and_modals() {
+    use iced::Point;
+    use termewnal_core::{KeyAction, ThemePalette, TunnelDirection};
+    use termewnal_ui::close_guard::{CloseGuardState, wrap_with_close_guard_modal};
+    use termewnal_ui::context_menu::{
+        ContextMenuKind, ContextMenuState, render_context_menu_overlay,
+    };
+    use termewnal_ui::terminal_ergonomics::paste_confirm_modal_view_responsive;
+    use termewnal_ui::v2_modals::ProtocolLauncherTab;
+
+    let temp = TempDir::new().expect("create temp XDG root");
+    let paths = ConfigPaths::from_root(temp.path());
+    let mut state = super::common::boot_test_app(paths).expect("boot AppState");
+    let w1 = window::Id::unique();
+    let _ = state.update(Message::WindowOpened(w1));
+
+    // 1. Terminal search toggles (Aa / .*), invalid regex error, Shift+Enter, and Escape when blurred.
+    let sid = state.active_session_id().expect("active session");
+    if let Some(session) = state.session(sid) {
+        session
+            .pty()
+            .buffer()
+            .feed_bytes(b"AlphaMatch\r\nalphamatch\r\ncode_42\r\n");
+    }
+    let _ = state.update(Message::OpenSearch);
+    let _ = state.update(Message::SearchQueryChanged("alphamatch".to_string()));
+    assert_eq!(state.search().matches.len(), 2);
+    let _ = state.update(Message::SearchToggleCaseSensitive);
+    assert!(state.search().case_sensitive);
+    assert_eq!(state.search().matches.len(), 1);
+    let _ = state.update(Message::SearchToggleCaseSensitive);
+    let _ = state.update(Message::SearchToggleRegex);
+    assert!(state.search().use_regex);
+    let _ = state.update(Message::SearchQueryChanged("[unclosed".to_string()));
+    assert!(state.search().regex_error.is_some());
+    assert_eq!(state.search().status_label(), "Invalid regex");
+
+    let _ = state.update(Message::SearchQueryChanged("alphamatch".to_string()));
+    assert!(state.search().regex_error.is_none());
+    assert_eq!(state.search().active_index, Some(0));
+    let _ = state.update(Message::SearchModifiersShift(true));
+    let _ = state.update(Message::SearchSubmit);
+    assert_eq!(state.search().active_index, Some(1));
+    let _ = state.update(Message::SearchModifiersShift(false));
+
+    // Clicking toolbar/terminal blurs input_focused, yet Escape still closes search cleanly.
+    let _ = state.update(Message::TerminalFocused);
+    assert!(!state.search().input_focused);
+    drop(state.view(w1));
+    let _ = state.update(Message::EscapePressed);
+    assert!(!state.search().open);
+
+    // Multi-line paste preview modal renders cleanly.
+    let palette = ThemePalette::for_name("dark");
+    let pending = termewnal_ui::terminal_ergonomics::PendingPaste::new(
+        sid,
+        "line 1\nline 2\nline 3".to_string(),
+    );
+    drop(paste_confirm_modal_view_responsive(&pending, &palette, 720.0));
+
+    // 2. Command Palette scroll-into-view & render across navigation steps.
+    let _ = state.update(Message::ToggleCommandPalette);
+    assert!(state.command_palette().is_open());
+    let _ = state.update(Message::CommandPaletteSelectNext);
+    let _ = state.update(Message::CommandPaletteSelectNext);
+    let _ = state.update(Message::CommandPaletteSelectPrevious);
+    drop(state.view(w1));
+    let _ = state.update(Message::CloseCommandPalette);
+
+    // 3. Tall ContextMenu renders safely at 640x480 and 1440x900 without clipping panic.
+    let mut menu_state = ContextMenuState::default();
+    let many_groups: Vec<String> = (0..12).map(|i| format!("Group-{i}")).collect();
+    for kind in [
+        ContextMenuKind::Terminal {
+            session_id: sid,
+            has_selection: true,
+            logging_active: false,
+            is_ssh: true,
+        },
+        ContextMenuKind::Sidebar {
+            group_name: Some("Group-0".to_string()),
+            profile_id: Some("p1".to_string()),
+            profile_name: Some("Prod Bastion".to_string()),
+            available_groups: many_groups,
+        },
+    ] {
+        menu_state.active = Some((kind, Point::new(600.0, 450.0)));
+        for (mw, mh) in [(640.0, 480.0), (1440.0, 900.0)] {
+            assert!(render_context_menu_overlay(&menu_state, mw, mh, &palette).is_some());
+        }
+    }
+
+    // 4. CloseGuard backdrop overlay renders and Escape cancels CloseGuardState.
+    let base: iced::Element<'_, Message, iced::Theme, iced::Renderer> =
+        iced::widget::text("base").into();
+    drop(wrap_with_close_guard_modal(
+        base,
+        CloseGuardState::Confirming {
+            window_id: w1,
+            active_standalone_tunnels: 1,
+            active_transfers: 2,
+        },
+        w1,
+        Message::CloseGuardCancel,
+        Message::CloseGuardKeepRunningInBackground,
+        Message::CloseGuardStopAndQuit,
+        &palette,
+    ));
+
+    // 5. Sidebar filter empty state & Clear filter action.
+    let _ = state.update(Message::SidebarToggleTagFilter("ops".to_string()));
+    let _ = state.update(Message::SidebarFilterChanged("definitely-missing".to_string()));
+    drop(state.view(w1));
+    let _ = state.update(Message::SidebarClearFilters);
+    assert_eq!(state.sidebar().filter_query(), "");
+    assert_eq!(state.sidebar().selected_tag(), None);
+
+    // 6. Settings UI: invalid highlight hex surfaces error, duplicate keybindings trigger Conflict,
+    //    and Reset All two-step confirmation flows cleanly.
+    let _ = state.update(Message::OpenSettingsModal);
+    let _ = state.update(Message::SettingsHighlightPatternChanged("ERROR".to_string()));
+    let _ = state.update(Message::SettingsHighlightFgChanged("not-a-hex".to_string()));
+    let _ = state.update(Message::SettingsAddHighlightRule);
+    assert!(state.settings_ui().error().is_some());
+
+    let _ = state.update(Message::SettingsSelectTab(SettingsTab::Keybindings));
+    let _ = state.update(Message::SettingsKeybindingChanged {
+        action: KeyAction::OpenSettings,
+        value: "Ctrl+Shift+T".to_string(),
+    });
+    let conflicts = state.settings_ui().keybinding_conflicts();
+    assert!(conflicts.contains(&KeyAction::OpenSettings));
+    assert!(conflicts.contains(&KeyAction::NewTab));
+    let _ = state.update(Message::SettingsRequestResetAllKeybindings);
+    drop(state.view(w1));
+    let _ = state.update(Message::SettingsCancelResetAllKeybindings);
+    let _ = state.update(Message::SettingsResetAllKeybindings);
+    assert!(state.settings_ui().keybinding_conflicts().is_empty());
+    let _ = state.update(Message::CloseSettingsModal);
+
+    // 7. Profile Editor Dynamic (-D) tunnel & Protocol Launcher Serial tab render cleanly.
+    let _ = state.update(Message::OpenNewProfileModal);
+    let _ = state.update(Message::ProfileFormKindChanged(ProfileKindChoice::Ssh));
+    let _ = state.update(Message::ProfileFormTunnelDirectionChanged(
+        TunnelDirection::Dynamic,
+    ));
+    let _ = state.update(Message::ProfileFormTunnelNameChanged("socks".to_string()));
+    let _ = state.update(Message::ProfileFormTunnelBindPortChanged("1080".to_string()));
+    let _ = state.update(Message::ProfileFormAddTunnel);
+    drop(state.view(w1));
+    let _ = state.update(Message::CloseProfileEditor);
+
+    let _ = state.update(Message::OpenProtocolLauncherModal(ProtocolLauncherTab::Serial));
+    drop(state.view(w1));
+    let _ = state.update(Message::CloseProtocolLauncherModal);
+}
+
+
+
+

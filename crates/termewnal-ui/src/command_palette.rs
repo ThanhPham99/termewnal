@@ -27,6 +27,11 @@ pub const fn quick_connect_input_id() -> Id {
     Id::new("command-palette-quick-connect-input")
 }
 
+/// Returns the static widget [`Id`] for the Command Palette scrollable results list.
+pub const fn command_palette_list_id() -> Id {
+    Id::new("command-palette-list")
+}
+
 /// Active mode inside the Command Palette modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CommandPaletteMode {
@@ -146,6 +151,7 @@ pub enum PaletteAction {
     SplitPane(SplitAxis),
     TogglePaneZoom,
     ToggleBroadcastInput,
+    ToggleQuake,
     ToggleSidebar,
     ToggleSftpDrawer,
     CloseFocusedPane,
@@ -809,6 +815,19 @@ fn workspace_command_items() -> Vec<PaletteItem> {
             action: PaletteAction::ToggleBroadcastInput,
         },
         PaletteItem {
+            id: "cmd:toggle-quake".to_string(),
+            category: PaletteCategory::Command,
+            title: "Toggle Quake Console".to_string(),
+            subtitle: "Show or hide the global drop-down Quake console window".to_string(),
+            keywords: vec![
+                "quake".to_string(),
+                "dropdown".to_string(),
+                "console".to_string(),
+            ],
+            shortcut: None,
+            action: PaletteAction::ToggleQuake,
+        },
+        PaletteItem {
             id: "cmd:toggle-sidebar".to_string(),
             category: PaletteCategory::Command,
             title: "Toggle Profiles Sidebar".to_string(),
@@ -1106,20 +1125,27 @@ fn render_search_mode<'a>(
         }
     }
 
+    let left_hints = row![
+        keycap_pill("↑/↓", chrome),
+        text("Navigate").size(FONT_META).color(chrome.text_muted),
+        keycap_pill("Enter", chrome),
+        text("Select").size(FONT_META).color(chrome.text_muted),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(4);
+    let right_esc = row![
+        keycap_pill("Esc", chrome),
+        text("Close").size(FONT_META).color(chrome.text_muted),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
     let footer_hint = container(
-        row![
-            keycap_pill("↑/↓", chrome),
-            text("Navigate").size(FONT_META).color(chrome.text_muted),
-            keycap_pill("Enter", chrome),
-            text("Select").size(FONT_META).color(chrome.text_muted),
-            space::horizontal(),
-            keycap_pill("Esc", chrome),
-            text("Close").size(FONT_META).color(chrome.text_muted),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(4),
+        row![container(left_hints).width(Length::Fill), right_esc]
+            .spacing(8)
+            .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .padding([7, 14])
@@ -1132,6 +1158,7 @@ fn render_search_mode<'a>(
         input,
         hairline_h(chrome),
         scrollable(list_col)
+            .id(command_palette_list_id())
             .style(tabby_scrollable_style(chrome))
             .width(Length::Fill)
             .height(Length::Fixed(list_height)),

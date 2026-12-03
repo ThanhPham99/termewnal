@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
+use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::fs::Metadata;
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use termewnal_core::vault::SecretStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -16,7 +17,7 @@ use crate::auth::{
     OsAgentConnector, SshInteractionHandler,
 };
 use crate::client::{SshConnectConfig, SshTransport, await_channel_reply};
-use crate::error::SshError;
+use crate::error::{SshError, map_remote_sftp_io_error};
 
 /// Default maximum SFTP packet length (`256 KiB`).
 pub const DEFAULT_SFTP_MAX_PACKET_LEN: u32 = 262_144;
@@ -571,20 +572,19 @@ impl TransferTransportPool {
                     notice: None,
                 })
             }
-            Err(err) if is_silent_auth_blocked(&err) => {
-                if let Some(primary) = active_primary {
-                    self.establish_mux_fallback(
-                        &endpoint.key,
-                        role,
-                        primary,
-                        "Secondary connection required interactive 2FA/auth; fell back to multiplexed SFTP channel on Primary Transport.",
-                    )
-                    .await
+            Err(err) => {
+                if let Some(primary) = active_primary.filter(|p| !p.is_closed()) {
+                    let reason = if is_silent_auth_blocked(&err) {
+                        "Secondary connection required interactive 2FA/auth; fell back to multiplexed SFTP channel on Primary Transport."
+                    } else {
+                        "Secondary transfer connection failed; fell back to multiplexed SFTP channel on Primary Transport."
+                    };
+                    self.establish_mux_fallback(&endpoint.key, role, primary, reason)
+                        .await
                 } else {
                     Err(err)
                 }
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -940,6 +940,20 @@ impl SftpManager {
         Ok(RemoteDirEntry::from_metadata(name, path.to_string(), &meta))
     }
 
+    /// Reads the raw symlink target path for `path` (`readlink`).
+    pub async fn read_link(
+        &self,
+        endpoint: &SftpEndpoint,
+        path: &str,
+    ) -> Result<String, SshError> {
+        let (target, _) = self
+            .run_browser_with_reconnect(endpoint, |session| {
+                Box::pin(async move { Ok(session.read_link(path).await?) })
+            })
+            .await?;
+        Ok(target)
+    }
+
     /// Creates a remote directory at `path`.
     pub async fn mkdir(&self, endpoint: &SftpEndpoint, path: &str) -> Result<(), SshError> {
         self.run_browser_with_reconnect(endpoint, |session| {
@@ -1043,7 +1057,8 @@ impl SftpManager {
         Ok(content)
     }
 
-    /// Writes `content` UTF-8 bytes back to remote `path` (creating or truncating).
+    /// Writes `content` UTF-8 bytes back to remote `path` via sibling temp staging and atomic
+    /// `posix_rename` (falling back to direct write if the server rejects temp staging).
     pub async fn write_text_file(
         &self,
         endpoint: &SftpEndpoint,
@@ -1052,15 +1067,83 @@ impl SftpManager {
     ) -> Result<(), SshError> {
         self.run_browser_with_reconnect(endpoint, |session| {
             Box::pin(async move {
-                let mut remote_file = session
+                let tmp_path = format!("{path}.termewnal.tmp");
+                let mut use_direct = false;
+                match session
                     .open_with_flags(
-                        path,
+                        tmp_path.as_str(),
                         OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
                     )
-                    .await?;
-                remote_file.write_all(content.as_bytes()).await?;
-                remote_file.flush().await?;
-                remote_file.shutdown().await?;
+                    .await
+                {
+                    Ok(mut tmp_file) => {
+                        if let Err(err) =
+                            write_all_flush_shutdown(&mut tmp_file, content.as_bytes()).await
+                        {
+                            drop(tmp_file);
+                            let _ = session.remove_file(tmp_path.as_str()).await;
+                            if err.is_connection_error() {
+                                return Err(err);
+                            }
+                            use_direct = true;
+                        } else {
+                            drop(tmp_file);
+                            match session.posix_rename(tmp_path.as_str(), path).await {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if let Err(rename_err) =
+                                        session.rename(tmp_path.as_str(), path).await
+                                    {
+                                        let ssh_err = SshError::from(rename_err);
+                                        let _ = session.remove_file(tmp_path.as_str()).await;
+                                        if ssh_err.is_connection_error() {
+                                            return Err(ssh_err);
+                                        }
+                                        use_direct = true;
+                                    }
+                                }
+                                Err(SftpClientError::Status(status))
+                                    if status.status_code == StatusCode::OpUnsupported =>
+                                {
+                                    if let Err(rename_err) =
+                                        session.rename(tmp_path.as_str(), path).await
+                                    {
+                                        let ssh_err = SshError::from(rename_err);
+                                        let _ = session.remove_file(tmp_path.as_str()).await;
+                                        if ssh_err.is_connection_error() {
+                                            return Err(ssh_err);
+                                        }
+                                        use_direct = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    let ssh_err = SshError::from(err);
+                                    let _ = session.remove_file(tmp_path.as_str()).await;
+                                    if ssh_err.is_connection_error() {
+                                        return Err(ssh_err);
+                                    }
+                                    use_direct = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let ssh_err = SshError::from(err);
+                        if ssh_err.is_connection_error() {
+                            return Err(ssh_err);
+                        }
+                        use_direct = true;
+                    }
+                }
+                if use_direct {
+                    let mut remote_file = session
+                        .open_with_flags(
+                            path,
+                            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                        )
+                        .await?;
+                    write_all_flush_shutdown(&mut remote_file, content.as_bytes()).await?;
+                }
                 Ok(())
             })
         })
@@ -1139,6 +1222,11 @@ impl SftpManager {
         }
         self.run_browser_with_reconnect(endpoint, |session| {
             Box::pin(async move {
+                let root_meta = session.symlink_metadata(path).await?;
+                if root_meta.file_type() != FileType::Dir {
+                    session.remove_file(path).await?;
+                    return Ok(());
+                }
                 let mut pending = vec![path.to_string()];
                 let mut dirs_bottom_up = Vec::new();
                 while let Some(dir) = pending.pop() {
@@ -1166,6 +1254,18 @@ impl SftpManager {
         .await
         .map(|_| ())
     }
+}
+
+async fn write_all_flush_shutdown(
+    file: &mut russh_sftp::client::fs::File,
+    bytes: &[u8],
+) -> Result<(), SshError> {
+    file.write_all(bytes)
+        .await
+        .map_err(map_remote_sftp_io_error)?;
+    file.flush().await.map_err(map_remote_sftp_io_error)?;
+    file.shutdown().await.map_err(map_remote_sftp_io_error)?;
+    Ok(())
 }
 
 fn path_leaf_name(path: &str) -> String {

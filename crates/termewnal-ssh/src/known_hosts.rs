@@ -163,6 +163,38 @@ pub fn verify_known_host_path(
     })
 }
 
+/// Returns distinct key algorithm names already recorded for `(host, port)` in `path`.
+pub fn recorded_algorithms_for_host(path: &Path, host: &str, port: u16) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut algorithms = Vec::new();
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(entry) = parse_known_hosts_line(trimmed, line_no, path) else {
+            continue;
+        };
+        if matches!(
+            entry.marker,
+            Some(Marker::CertAuthority) | Some(Marker::Revoked)
+        ) {
+            continue;
+        }
+        if !matches_host_patterns(host, port, entry.hosts) {
+            continue;
+        }
+        let alg = entry.pubkey.algorithm().as_str().to_string();
+        if !algorithms.contains(&alg) {
+            algorithms.push(alg);
+        }
+    }
+    algorithms
+}
+
 /// Appends `(host, port, pubkey)` to `path` if not already present, creating parent directories
 /// and enforcing `0600` file permissions on Unix.
 pub fn record_known_host_path(

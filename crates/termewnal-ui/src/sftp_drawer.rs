@@ -7,7 +7,7 @@ use iced::advanced::renderer::{self};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::widget::{
-    button, column, container, progress_bar, row, scrollable, space, text, text_input,
+    button, column, container, progress_bar, row, scrollable, space, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Color, Element, Event, Length, Point, Rectangle, Size, Theme, Vector, mouse,
@@ -26,10 +26,10 @@ use crate::app::{Message, SessionId};
 use crate::tunnel_ui::RECONNECT_NOTICE_TTL;
 use crate::ui_theme::{
     ChromePalette, DividerDragState, DividerPress, FONT_BODY, FONT_META, FONT_SUBHEAD, PillTone,
-    apple_checkbox, badge_pill, draw_interactive_divider, hairline_h, inset_well_style,
-    modal_card_style, modal_overlay, modal_width, mono_font, pill_button_style, sheet_header,
-    styled_input_style, tab_bar_button_style, tabby_progress_style, tabby_scrollable_style,
-    ui_font_medium,
+    apple_checkbox, badge_pill, chrome_tooltip, colored_progress_style, draw_interactive_divider,
+    hairline_h, inset_well_style, modal_card_style, modal_overlay, modal_width, mono_font,
+    pill_button_style, sheet_header, styled_input_style, tab_bar_button_style,
+    tabby_scrollable_style, ui_font_medium,
 };
 
 /// Default width in logical pixels of the right-docked SFTP Panel (`SFTP+`).
@@ -126,6 +126,7 @@ pub struct SftpDrawerState {
     download_dir: PathBuf,
     queue_snapshot: TransferQueueSnapshot,
     list_generation: u64,
+    entries_rev: u64,
     pub plus: crate::sftp_plus::SftpPlusState,
 }
 
@@ -159,6 +160,7 @@ impl Default for SftpDrawerState {
             download_dir,
             queue_snapshot: TransferQueueSnapshot::default(),
             list_generation: 0,
+            entries_rev: 0,
             plus,
         }
     }
@@ -345,6 +347,7 @@ impl SftpDrawerState {
             self.bound_session_id = session_id;
             self.current_path = ".".to_string();
             self.entries.clear();
+            self.entries_rev = self.entries_rev.wrapping_add(1);
             self.browser_error = None;
             self.connection_state = SftpConnectionState::Idle;
             self.was_reconnecting = false;
@@ -392,6 +395,11 @@ impl SftpDrawerState {
     /// Returns the cached remote directory entries.
     pub fn entries(&self) -> &[RemoteDirEntry] {
         &self.entries
+    }
+
+    /// Monotonically incremented whenever `entries` changes (used by UI filter/sort caching).
+    pub fn entries_rev(&self) -> u64 {
+        self.entries_rev
     }
 
     /// Returns `true` while an SFTP directory listing request is in flight.
@@ -442,6 +450,7 @@ impl SftpDrawerState {
                 let resolved = listing.resolved_path.clone();
                 self.current_path = resolved.clone();
                 self.entries = listing.entries;
+                self.entries_rev = self.entries_rev.wrapping_add(1);
                 self.browser_error = None;
                 self.transport_notice = Some(SftpStatusNotice {
                     mode: listing.transport_mode,
@@ -1038,49 +1047,133 @@ pub(crate) fn render_transfer_queue_section<'a>(
     chrome: ChromePalette,
 ) -> Element<'a, Message, Theme, iced::Renderer> {
     let snap = state.queue_snapshot();
-    let header = row![
-        text(format!(
-            "Transfers ({} active, {} queued)",
-            snap.active_count, snap.queued_count
-        ))
-        .size(FONT_SUBHEAD)
-        .font(ui_font_medium())
-        .color(chrome.text_primary)
-        .width(Length::Fill),
+    let has_active = snap
+        .transfers
+        .iter()
+        .any(|t| matches!(t.status, TransferStatus::Queued | TransferStatus::InProgress));
+    let has_paused = snap
+        .transfers
+        .iter()
+        .any(|t| matches!(t.status, TransferStatus::Paused));
+    let has_failed = snap
+        .transfers
+        .iter()
+        .any(|t| matches!(t.status, TransferStatus::Failed { .. } | TransferStatus::Cancelled));
+
+    let mut header_actions = row![].spacing(4).align_y(Alignment::Center);
+    if has_active {
+        header_actions = header_actions.push(chrome_tooltip(
+            button(text("Pause All").size(FONT_META))
+                .padding([3, 7])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::PauseAllTransfers),
+            "Pause all active and queued transfers",
+            tooltip::Position::Top,
+            chrome,
+        ));
+    }
+    if has_paused {
+        header_actions = header_actions.push(chrome_tooltip(
+            button(text("Resume All").size(FONT_META))
+                .padding([3, 7])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::ResumeAllTransfers),
+            "Resume all paused transfers",
+            tooltip::Position::Top,
+            chrome,
+        ));
+    }
+    if has_failed {
+        header_actions = header_actions.push(chrome_tooltip(
+            button(text("Retry Failed").size(FONT_META))
+                .padding([3, 7])
+                .style(tab_bar_button_style(chrome, false, false))
+                .on_press(Message::RetryFailedTransfers),
+            "Retry all failed or cancelled transfers",
+            tooltip::Position::Top,
+            chrome,
+        ));
+    }
+    header_actions = header_actions.push(chrome_tooltip(
         button(text("Clear").size(FONT_META))
             .padding([3, 7])
             .style(tab_bar_button_style(chrome, false, false))
             .on_press(Message::ClearFinishedTransfers),
+        "Clear completed, skipped, and cancelled transfers",
+        tooltip::Position::Top,
+        chrome,
+    ));
+
+    let header = row![
+        container(
+            text(format!(
+                "Transfers ({} active, {} queued)",
+                snap.active_count, snap.queued_count
+            ))
+            .size(FONT_SUBHEAD)
+            .font(ui_font_medium())
+            .color(chrome.text_primary)
+            .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true),
+        header_actions,
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let mut list = column![].spacing(4);
     if snap.transfers.is_empty() {
-        list = list.push(
+        return column![
+            header,
             text("No transfers queued. Drop files onto SFTP+ or Shift+Drop on SSH pane.")
                 .size(FONT_META)
                 .color(chrome.text_muted),
+        ]
+        .spacing(4)
+        .width(Length::Fill)
+        .into();
+    }
+
+    let mut list = column![].spacing(4);
+    let total = snap.transfers.len();
+    for (idx, item) in snap.transfers.iter().enumerate() {
+        let dir = item.direction.label();
+        let pct = if item.total_bytes > 0 {
+            ((item.progress_fraction() * 100.0).round() as u32).min(100)
+        } else if matches!(item.status, TransferStatus::Completed) {
+            100
+        } else {
+            0
+        };
+        let rate = if item.throughput_bytes_per_sec > 0 {
+            format!(" at {}/s", format_bytes(item.throughput_bytes_per_sec))
+        } else {
+            String::new()
+        };
+        let eta = if matches!(item.status, TransferStatus::InProgress)
+            && item.throughput_bytes_per_sec > 0
+            && item.total_bytes > item.bytes_transferred
+        {
+            format!(
+                " · ETA {}",
+                format_transfer_eta(
+                    item.total_bytes - item.bytes_transferred,
+                    item.throughput_bytes_per_sec
+                )
+            )
+        } else {
+            String::new()
+        };
+        let mode = item
+            .transport_mode
+            .map(|m| format!(" ({})", m.label()))
+            .unwrap_or_default();
+        let subtitle = format!(
+            "{dir} — {} ({pct}%) — {} / {}{rate}{eta}{mode}",
+            item.status.label(),
+            format_bytes(item.bytes_transferred),
+            format_bytes(item.total_bytes),
         );
-    } else {
-        let total = snap.transfers.len();
-        for (idx, item) in snap.transfers.iter().enumerate() {
-            let dir = item.direction.label();
-            let rate = if item.throughput_bytes_per_sec > 0 {
-                format!(" at {}/s", format_bytes(item.throughput_bytes_per_sec))
-            } else {
-                String::new()
-            };
-            let mode = item
-                .transport_mode
-                .map(|m| format!(" ({})", m.label()))
-                .unwrap_or_default();
-            let subtitle = format!(
-                "{dir} — {} — {} / {}{rate}{mode}",
-                item.status.label(),
-                format_bytes(item.bytes_transferred),
-                format_bytes(item.total_bytes),
-            );
 
             let mut controls = row![].spacing(3).align_y(Alignment::Center);
             match &item.status {
@@ -1184,11 +1277,20 @@ pub(crate) fn render_transfer_queue_section<'a>(
 
             title_row = title_row.push(controls.wrap().vertical_spacing(4));
 
+            let bar_color = match &item.status {
+                TransferStatus::Failed { .. } | TransferStatus::Cancelled => chrome.danger,
+                TransferStatus::Paused | TransferStatus::AwaitingConflict => chrome.warning,
+                TransferStatus::Completed => chrome.success,
+                TransferStatus::Queued | TransferStatus::InProgress | TransferStatus::Skipped => {
+                    chrome.accent
+                }
+            };
+
             let mut item_col = column![
                 title_row,
                 progress_bar(0.0..=1.0, item.progress_fraction())
                     .girth(3.0)
-                    .style(tabby_progress_style(chrome)),
+                    .style(colored_progress_style(chrome, bar_color)),
                 text(subtitle)
                     .size(FONT_META)
                     .font(mono_font())
@@ -1217,9 +1319,8 @@ pub(crate) fn render_transfer_queue_section<'a>(
             }
 
             list = list.push(container(item_col).padding([4, 4]).width(Length::Fill));
-            if idx + 1 < total {
-                list = list.push(hairline_h(chrome));
-            }
+        if idx + 1 < total {
+            list = list.push(hairline_h(chrome));
         }
     }
 
@@ -1233,6 +1334,23 @@ pub(crate) fn render_transfer_queue_section<'a>(
     .spacing(6)
     .height(Length::FillPortion(2))
     .into()
+}
+
+/// Formats estimated remaining transfer duration concisely (`<1s`, `12s`, `2m 05s`, `1h 04m`).
+pub fn format_transfer_eta(remaining_bytes: u64, throughput_bps: u64) -> String {
+    if throughput_bps == 0 || remaining_bytes == 0 {
+        return "<1s".to_string();
+    }
+    let secs = remaining_bytes / throughput_bps;
+    if secs < 1 {
+        "<1s".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 /// Formats a byte count or throughput cleanly (`B`, `KiB`, `MiB`, `GiB`).
@@ -1308,30 +1426,31 @@ pub fn render_conflict_resolution_modal_responsive<'a>(
     .padding([10, 12])
     .style(move |_theme| inset_well_style(chrome));
 
+    let submit_rename_msg = (!trimmed_rename.is_empty()).then(|| Message::ResolveTransferConflict {
+        transfer_id,
+        resolution: ConflictResolution::Rename {
+            new_name: trimmed_rename.clone(),
+        },
+        apply_to_all,
+    });
     let rename_btn = button(text("Rename").size(FONT_BODY))
         .padding([6, 12])
         .style(pill_button_style(chrome, PillTone::Subtle))
-        .on_press_maybe((!trimmed_rename.is_empty()).then(|| {
-            Message::ResolveTransferConflict {
-                transfer_id,
-                resolution: ConflictResolution::Rename {
-                    new_name: trimmed_rename,
-                },
-                apply_to_all,
-            }
-        }));
+        .on_press_maybe(submit_rename_msg.clone());
 
-    let rename_row = row![
-        text_input("New filename...", rename_value)
-            .on_input(Message::TransferConflictRenameInputChanged)
-            .size(FONT_BODY)
-            .padding([7, 10])
-            .style(styled_input_style(chrome))
-            .width(Length::Fill),
-        rename_btn,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let mut rename_input = text_input("New filename...", rename_value)
+        .on_input(Message::TransferConflictRenameInputChanged)
+        .size(FONT_BODY)
+        .padding([7, 10])
+        .style(styled_input_style(chrome))
+        .width(Length::Fill);
+    if let Some(msg) = submit_rename_msg {
+        rename_input = rename_input.on_submit(msg);
+    }
+
+    let rename_row = row![rename_input, rename_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
     let apply_toggle = apple_checkbox(
         apply_to_all,
